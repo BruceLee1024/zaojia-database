@@ -20,12 +20,16 @@ export function isLocalFolderSupported() {
   return typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function';
 }
 
-export async function getStorageMode() {
-  return (await idb.get(STORAGE_MODE_KEY)) || 'indexeddb';
+function profileSetting(key, profile = getDataProfile()) {
+  return profile === 'personal' ? key : `${key}:${profile}`;
+}
+
+export async function getStorageMode(profile = getDataProfile()) {
+  return (await idb.get(profileSetting(STORAGE_MODE_KEY, profile))) || 'indexeddb';
 }
 
 export function getDataProfile() {
-  const profile = localStorage.getItem(DATA_PROFILE_KEY) || 'personal';
+  const profile = globalThis.localStorage?.getItem(DATA_PROFILE_KEY) || 'personal';
   return DATA_PROFILES.has(profile) ? profile : 'personal';
 }
 
@@ -35,30 +39,38 @@ export function setDataProfile(profile) {
   return profile;
 }
 
-function scopedStoreKey(store) { return `__costdb_profile:${getDataProfile()}:${store}`; }
+function scopedStoreKey(store, profile = getDataProfile()) { return `__costdb_profile:${profile}:${store}`; }
+function cacheKey(store, profile) { return typeof window === 'undefined' ? store : scopedStoreKey(store, profile); }
+const dirtyKey = profile => scopedStoreKey('__import_pending_stores', profile);
 
-async function readProfileStore(store, key = scopedStoreKey(store)) {
+async function readProfileStore(store, key = scopedStoreKey(store), profile = getDataProfile()) {
   if (typeof window === 'undefined') return await idb.get(store);
   const scoped = await idb.get(key);
   if (scoped !== undefined && scoped !== null) return scoped;
-  if (getDataProfile() !== 'personal') return scoped;
+  if (profile !== 'personal') return scoped;
   const legacy = await idb.get(store);
   if (legacy !== undefined && legacy !== null) await idb.set(key, legacy);
   return legacy;
 }
 
-export async function storageGet(store) {
-  const key = scopedStoreKey(store);
-  if (await getStorageMode() !== 'folder') return await readProfileStore(store, key);
-  const handle = await getStoredDirectoryHandle();
-  if (!handle || !(await hasPermission(handle, 'read'))) return await readProfileStore(store, key);
+export async function storageGet(store, profile = getDataProfile()) {
+  const key = scopedStoreKey(store, profile);
+  if (await getStorageMode(profile) !== 'folder') return await readProfileStore(store, key, profile);
+  const dirty = await idb.get(dirtyKey(profile)) || [];
+  const awaitingSync = localStorage.getItem(profileSetting(PENDING_SYNC_KEY, profile)) === 'true' && readSyncMeta(profile).stores?.includes(store);
+  if (dirty.includes(store) || awaitingSync) return readProfileStore(store, key, profile);
+  const handle = await getStoredDirectoryHandle(profile);
+  if (!handle || !(await hasPermission(handle, 'read'))) return await readProfileStore(store, key, profile);
   try {
+    const before = await readProfileStore(store, key, profile);
     const records = await readStoreFromDirectory(handle, store);
-    if (records) await idb.set(key, records);
-    return records || await readProfileStore(store, key);
+    if (!records) return before;
+    // Folder reads may finish after another tab has committed new business rows.
+    await idb.compareAndSetMany([[cacheKey(store, profile), records]], [[cacheKey(store, profile), before], [dirtyKey(profile), dirty]]);
+    return records;
   } catch (err) {
-    console.warn(`[storage] read folder store failed: ${store}`, err);
-    return await readProfileStore(store, key);
+    if (err.code !== 'IMPORT_STORE_CHANGED') console.warn(`[storage] read folder store failed: ${store}`, err);
+    return await readProfileStore(store, key, profile);
   }
 }
 
@@ -83,6 +95,40 @@ export async function storageSet(store, value) {
   });
 }
 
+// Business records and their receipt share one IndexedDB transaction. Folder files
+// stay cache-first until the complete mirror (including the receipt) is verified.
+export async function commitImportStores(changes, before, profile, mirror = true) {
+  const entries = Object.entries(changes).map(([store, value]) => [cacheKey(store, profile), value]);
+  const expected = Object.entries(before).map(([store, value]) => [cacheKey(store, profile), value]);
+  if (mirror && await getStorageMode(profile) === 'folder') {
+    const key = dirtyKey(profile);
+    const previous = await idb.get(key) || [];
+    entries.push([key, [...new Set([...previous, ...Object.keys(changes)])]]);
+    expected.push([key, previous]);
+  }
+  await idb.compareAndSetMany(entries, expected);
+}
+
+export async function mirrorImportStores(stores, profile, receipts, previousReceipts, askPermission = false) {
+  const handle = await getStoredDirectoryHandle(profile);
+  const granted = handle && (await hasPermission(handle, 'readwrite') || (askPermission && await requestPermission(handle, 'readwrite')));
+  if (!granted) throw new Error('请在设置中重新授权数据文件夹，然后补同步');
+  await enqueueFolderMutation(async () => {
+    const key = dirtyKey(profile);
+    const dirty = await idb.get(key) || [];
+    const expected = [[key, dirty]];
+    for (const store of stores) {
+      const current = await readProfileStore(store, scopedStoreKey(store, profile), profile) || [];
+      expected.push([cacheKey(store, profile), store === 'import_batches' ? previousReceipts : current]);
+      await writeStoreToDirectory(handle, store, store === 'import_batches' ? receipts : current);
+    }
+    await updateManifest(handle, stores);
+    await idb.compareAndSetMany([[key, dirty.filter(store => !stores.includes(store))],
+      [cacheKey('import_batches', profile), receipts]], expected);
+    markPendingSync(false, { stores }, profile);
+  });
+}
+
 export async function storageGetCache(store) {
   return await readProfileStore(store);
 }
@@ -96,6 +142,9 @@ export async function withFolderMirrorSuspended(operation) {
 // 备份恢复/清理专用：文件夹模式下必须同时写成 store、manifest 和 IDB，任一失败即回滚并向上抛出。
 // 普通 CRUD 继续使用 storageSet 的最终一致/待同步语义。
 export async function storageSetStrict(store, value) {
+  // A restored receipt follows the destination dataset, including any later recovery.
+  if (store === 'import_batches') value = value.map(batch => ({ ...batch, profile: getDataProfile(),
+    ...(batch.options && { options: { ...batch.options, profile: getDataProfile() } }) }));
   return enqueueFolderMutation(async () => {
     const key = scopedStoreKey(store);
     const previousIdb = await readProfileStore(store, key);
@@ -115,7 +164,7 @@ export async function storageSetStrict(store, value) {
       await writeStoreToDirectory(handle, store, value);
       await updateManifest(handle, [store]);
       await idb.set(typeof window === 'undefined' ? store : key, value);
-      markPendingSync(false);
+      markPendingSync(false, { stores: [store] });
     } catch (cause) {
       markPendingSync(true);
       try {
@@ -197,21 +246,22 @@ export async function getStorageStatus() {
     directoryName: handle?.name || '',
     permission,
     connected: mode === 'folder' && Boolean(handle) && permission === 'granted',
-    pendingSync: localStorage.getItem(PENDING_SYNC_KEY) === 'true',
+    pendingSync: localStorage.getItem(profileSetting(PENDING_SYNC_KEY)) === 'true' || (mode === 'folder' && Boolean((await idb.get(dirtyKey(getDataProfile())))?.length)),
     syncMeta: readSyncMeta(),
   };
 }
 
 export async function activateLocalFolderStorage(snapshotOrFactory) {
   if (!isLocalFolderSupported()) throw new Error('当前浏览器不支持选择本地数据文件夹，请使用 Chrome 或 Edge。');
-  const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+  const picked = await window.showDirectoryPicker({ mode: 'readwrite' });
+  const handle = getDataProfile() === 'demo' ? await picked.getDirectoryHandle('costdb-demo', { create: true }) : picked;
   if (!(await requestPermission(handle, 'readwrite'))) throw new Error('未获得本地文件夹读写权限。');
   const snapshot = typeof snapshotOrFactory === 'function'
     ? await snapshotOrFactory()
     : snapshotOrFactory;
   await persistDirectoryHandle(handle);
   await writeStoresToDirectory(handle, snapshot, { backupLabel: 'initial-migration' });
-  await idb.set(STORAGE_MODE_KEY, 'folder');
+  await idb.set(profileSetting(STORAGE_MODE_KEY), 'folder');
   markPendingSync(false);
   return await getStorageStatus();
 }
@@ -220,7 +270,7 @@ export async function reconnectLocalFolderStorage() {
   const handle = await getStoredDirectoryHandle();
   if (!handle) throw new Error('没有找到已保存的数据文件夹授权，请重新选择文件夹。');
   if (!(await requestPermission(handle, 'readwrite'))) throw new Error('未获得本地文件夹读写权限。');
-  await idb.set(STORAGE_MODE_KEY, 'folder');
+  await idb.set(profileSetting(STORAGE_MODE_KEY), 'folder');
   return await getStorageStatus();
 }
 
@@ -229,13 +279,13 @@ export async function syncBrowserCacheToLocalFolder(snapshot) {
   if (!handle) throw new Error('没有找到已保存的数据文件夹授权，请重新选择文件夹。');
   if (!(await requestPermission(handle, 'readwrite'))) throw new Error('未获得本地文件夹读写权限。');
   await writeStoresToDirectory(handle, snapshot, { backupLabel: 'manual-sync' });
-  await idb.set(STORAGE_MODE_KEY, 'folder');
+  await idb.set(profileSetting(STORAGE_MODE_KEY), 'folder');
   markPendingSync(false);
   return await getStorageStatus();
 }
 
 export async function switchToBrowserStorage() {
-  await idb.set(STORAGE_MODE_KEY, 'indexeddb');
+  await idb.set(profileSetting(STORAGE_MODE_KEY), 'indexeddb');
   markPendingSync(false);
   return await getStorageStatus();
 }
@@ -449,9 +499,9 @@ function strictStorageError(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
-async function getStoredDirectoryHandle() {
+async function getStoredDirectoryHandle(profile = getDataProfile()) {
   try {
-    return await idb.get(DIRECTORY_HANDLE_KEY);
+    return await idb.get(profileSetting(DIRECTORY_HANDLE_KEY, profile));
   } catch (err) {
     console.warn('[storage] read directory handle failed', err);
     return null;
@@ -459,7 +509,7 @@ async function getStoredDirectoryHandle() {
 }
 
 async function persistDirectoryHandle(handle) {
-  await idb.set(DIRECTORY_HANDLE_KEY, handle);
+  await idb.set(profileSetting(DIRECTORY_HANDLE_KEY), handle);
 }
 
 async function permissionState(handle, mode) {
@@ -481,16 +531,22 @@ async function requestPermission(handle, mode) {
   return await handle.requestPermission({ mode }) === 'granted';
 }
 
-function markPendingSync(value, meta = {}) {
-  localStorage.setItem(PENDING_SYNC_KEY, value ? 'true' : 'false');
-  const previous = readSyncMeta();
-  localStorage.setItem(SYNC_META_KEY, JSON.stringify(value
-    ? { ...previous, lastErrorAt: new Date().toISOString(), error: meta.error || previous.error || '', stores: [...new Set([...(previous.stores || []), ...(meta.stores || [])])] }
-    : { lastSuccessAt: new Date().toISOString(), lastErrorAt: '', error: '', stores: meta.stores || [] }));
+function markPendingSync(failed, meta = {}, profile = getDataProfile()) {
+  const flagKey = profileSetting(PENDING_SYNC_KEY, profile);
+  const previous = readSyncMeta(profile);
+  const pending = localStorage.getItem(flagKey) === 'true' ? previous.stores || [] : [];
+  const stores = failed ? [...new Set([...pending, ...(meta.stores || [])])]
+    : meta.stores ? pending.filter(store => !meta.stores.includes(store)) : [];
+  const stillPending = failed || stores.length > 0;
+  localStorage.setItem(flagKey, String(stillPending));
+  const now = new Date().toISOString();
+  localStorage.setItem(profileSetting(SYNC_META_KEY, profile), JSON.stringify(stillPending
+    ? { ...previous, lastErrorAt: failed ? now : previous.lastErrorAt, error: meta.error || previous.error || '', stores }
+    : { lastSuccessAt: now, lastErrorAt: '', error: '', stores: meta.stores || [] }));
 }
 
-function readSyncMeta() {
-  try { return JSON.parse(localStorage.getItem(SYNC_META_KEY) || '{}') || {}; } catch { return {}; }
+function readSyncMeta(profile = getDataProfile()) {
+  try { return JSON.parse(localStorage.getItem(profileSetting(SYNC_META_KEY, profile)) || '{}') || {}; } catch { return {}; }
 }
 
 function timestampForFile() {

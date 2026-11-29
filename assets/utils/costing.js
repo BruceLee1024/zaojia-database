@@ -3,6 +3,15 @@ export function calculateAmount(qty = 0, unitPrice = 0, factor = 1) {
   return (Number(qty) || 0) * (Number(unitPrice) || 0) * (Number(factor) || 1);
 }
 
+export function finiteAmount(value) {
+  if ((typeof value !== 'number' && typeof value !== 'string') || String(value).trim() === '') return null;
+  return Number.isFinite(Number(value)) ? Number(value) : null;
+}
+
+export function storedLineAmount(line) {
+  return finiteAmount(line.amount) ?? calculateAmount(line.qty, line.unitPrice, line.factor);
+}
+
 export function hasMissingPrice(value) {
   return !(Number(value) > 0);
 }

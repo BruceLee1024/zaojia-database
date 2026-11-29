@@ -39,10 +39,20 @@ function splitNameFeature(row) {
 }
 
 /** 从 file 解析为行数据 */
-export async function parseExcel(file) {
+export const SOURCE_LOCATION = Symbol('import source location');
+
+export async function parseExcel(file, { includeLocation = false } = {}) {
   const workbook = await parseImportFile(file);
   const region = detectImportRegions(workbook).find(item => !item.hidden && item.rows.length);
-  if (region) return legacyRowsFromRegion(region);
+  if (region) {
+    const rows = legacyRowsFromRegion(region);
+    if (includeLocation) rows.forEach((record, index) => {
+      const row = region.rows[index];
+      record[SOURCE_LOCATION] = { sheetName: region.sheetName, regionId: region.id, sourceRowNumber: row.sourceRowNumber,
+        sourceRowNumbers: [row.sourceRowNumber, ...(row.continuationRows || [])] };
+    });
+    return rows;
+  }
   throw new Error('未能识别清单表头，请确认文件包含项目名称、单位、工程量等字段。');
 }
 

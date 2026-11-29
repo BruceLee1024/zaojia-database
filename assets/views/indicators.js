@@ -1264,7 +1264,7 @@ function samplesView() {
         </label>
         <label class="text-xs font-medium text-slate-500">来源
           <select onchange="window.__indicators.sampleFilter('sourceType', this.value)" class="mt-1 h-9 w-40 rounded border border-slate-300 bg-white px-2 text-sm">
-            ${['', 'excel', 'current_boq', 'version', 'archived_project'].map(v => `<option value="${v}" ${state.sample.sourceType === v ? 'selected' : ''}>${v || '全部来源'}</option>`).join('')}
+            ${['', 'excel', 'unified_table_import', 'current_boq', 'version', 'archived_project'].map(v => `<option value="${v}" ${state.sample.sourceType === v ? 'selected' : ''}>${v || '全部来源'}</option>`).join('')}
           </select>
         </label>
         <label class="text-xs font-medium text-slate-500">质量
@@ -1321,7 +1321,7 @@ function sampleRow(s) {
     <td class="py-2 px-3"><span class="badge ${s.status === 'formal' ? 'badge-green' : 'badge-yellow'}">${s.status === 'formal' ? '正式' : '候选'}</span></td>
     <td class="px-2 text-slate-600">${esc(s.factType)}</td>
     <td class="px-2">${esc(project?.name || '-')}</td>
-    <td class="px-2 text-slate-500">${esc(s.sourceType)}</td>
+    <td class="px-2 text-slate-500">${esc(s.payload?.sourceName || s.sourceType)}</td>
     <td class="px-2 max-w-[320px] truncate" title="${label.replace(/"/g, '&quot;')}">${label}</td>
     <td class="px-2"><span class="badge ${s.quality?.level === '低可信' ? 'badge-red' : s.quality?.level === '需复核' ? 'badge-yellow' : 'badge-gray'}">${esc(s.quality?.level || '-')}</span></td>
     <td class="px-2 text-right text-slate-500 tabular-nums">${esc(formatTime(s.createdAt))}</td>
@@ -1349,7 +1349,9 @@ function showLineage(id) {
       <div class="grid grid-cols-2 gap-2">
         ${lineageTile('项目', project?.name || '-')}
         ${lineageTile('事实类型', sample.factType)}
-        ${lineageTile('来源', `${sample.sourceType} / ${sample.sourceId || '-'}`)}
+        ${lineageTile('来源', `${sample.payload?.sourceName || sample.sourceType} / ${sample.sourceId || '-'}`)}
+        ${sample.payload?.sheetName ? lineageTile('源表位置', `${sample.payload.sheetName} · 第 ${(sample.payload.sourceRowNumbers || []).join('、')} 行`) : ''}
+        ${report ? lineageTile('质检范围', `${report.scope === 'batch' ? '本批导入' : report.projectId ? '项目清单' : '全库清单'} · ${report.totalLines} 行`) : ''}
         ${lineageTile('质量', sample.quality?.level || '-')}
         ${lineageTile('来源记录 ID', sample.lineageId || '-')}
         ${lineageTile('数据集', sample.datasetKey || '-')}

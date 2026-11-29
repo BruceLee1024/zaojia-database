@@ -76,6 +76,10 @@ function exposeQuotaActions() {
 export async function render(workspace = document.getElementById('workspace'), { preserveSelection = false } = {}) {
   const params = window.__app?.state?.routeParams || {};
   if (!preserveSelection && !params.selectedId && !(Array.isArray(params.quotaItemIds) && params.quotaItemIds[0])) editorState.selectedId = '';
+  if (params.resetFilters && params.selectedId) {
+    Object.assign(filterState, { specialty: '', category: '', unit: '', page: 1 });
+    delete params.resetFilters;
+  }
   if (params.keyword != null) filterState.keyword = params.keyword;
   if (params.priceStatus != null) filterState.priceStatus = params.priceStatus;
   const routedSelection = params.selectedId || (Array.isArray(params.quotaItemIds) ? params.quotaItemIds[0] : '');

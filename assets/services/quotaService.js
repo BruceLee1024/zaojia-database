@@ -7,6 +7,8 @@ import { parseQuotaUnit } from './boqQuotaRelationService.js?v=6.15';
 import { normalizeQuotaBreakdown } from '../utils/quotaBreakdown.js?v=6.15';
 import { normalizeSpecialty } from '../utils/specialty.js?v=6.15';
 
+import { quotaIdentity, indexIdentities, resolveImportMatch, importFieldChanges } from './importIdentity.js?v=6.15';
+
 export const quotaService = {
   /** 列出所有定额，支持分类/关键字过滤 */
   async list({ keyword = '', category = '', specialty = '', unit = '', priceStatus = '' } = {}) {
@@ -115,10 +117,11 @@ export const quotaService = {
   },
 
   /** 导入已经统一引擎标准化的定额行。 */
-  async importRows(inputRows = [], { sourceRows = null, updateExisting = true } = {}) {
-    const items = await quotaRepo.all();
+  async importRows(inputRows = [], { sourceRows = null, updateExisting = true, choices = {}, repos = { quotaRepo } } = {}) {
+    const items = (await repos.quotaRepo.all()).map(item => ({ ...item }));
+    const byIdentity = indexIdentities(items, quotaIdentity);
     const result = {
-      total: inputRows.length,
+      rows: [], total: inputRows.length,
       success: 0,
       failed: 0,
       missingPrice: 0,
@@ -138,26 +141,36 @@ export const quotaService = {
       const kind = original ? detectRowKind(original) : input ? 'quota' : 'unknown';
       if (kind === 'boq') {
         result.skipped++;
+        result.rows.push({ index: idx, status: 'skipped', issues: [{ severity: 'warning', message: '工程量清单行' }] });
         result.warnings.push(`第 ${idx + 2} 行是工程量清单格式，已跳过。`);
         return;
       }
       if (kind === 'unknown') {
         result.failed++;
+        result.rows.push({ index: idx, status: 'error', issues: [{ severity: 'error', message: '无法识别表头或清单名称' }] });
         result.warnings.push(`第 ${idx + 2} 行无法识别表头或缺少清单名称。`);
         return;
       }
       const item = original ? rowToQuotaItem(original) : { ...input, priceTotal: Number(input?.priceTotal || 0), priceMissing: hasMissingPrice(input?.priceTotal) };
       if (!item.name) {
         result.failed++;
+        result.rows.push({ index: idx, status: 'error', issues: [{ severity: 'error', message: '缺少清单名称' }] });
         result.warnings.push(`第 ${idx + 2} 行缺少清单名称，未导入。`);
         return;
       }
       if (hasMissingPrice(item.priceTotal)) result.missingPrice++;
       const specialty = normalizeSpecialty(item.specialty);
-      const k = specialty + '|' + item.name + '|' + (item.feature || '').slice(0, 30);
-      const exist = items.find(x => `${normalizeSpecialty(x.specialty)}|${x.name}|${(x.feature || '').slice(0, 30)}` === k);
+      const identity = quotaIdentity(item);
+      const match = resolveImportMatch(byIdentity.get(identity), choices[input?.rowId]);
+      if (match.status) {
+        result[match.status === 'conflict' ? 'failed' : 'skipped']++;
+        result.rows.push({ index: idx, ...match, issues: [{ severity: match.status === 'conflict' ? 'error' : 'warning', message: match.message }] });
+        return;
+      }
+      const exist = match.existing;
       if (exist && !updateExisting) {
         result.skipped++;
+        result.rows.push({ index: idx, status: 'skipped', targetId: exist.id, alternatives: match.alternatives, issues: [{ severity: 'warning', message: '已关闭更新已有定额' }] });
         result.warnings.push(`第 ${idx + 2} 行与已有定额“${exist.name}”身份相同，未覆盖。`);
         return;
       }
@@ -173,11 +186,13 @@ export const quotaService = {
         priceStatus: quotaPriceStatus(item.priceTotal, item.priceMissing !== true),
         updatedAt: new Date().toISOString(),
       };
+      delete obj.rowId;
+      result.rows.push({ index: idx, status: exist ? 'updated' : 'created', targetId: obj.id, alternatives: match.alternatives, changes: importFieldChanges(exist, obj) });
       if (exist) { Object.assign(exist, obj); result.updated++; }
-      else { items.push(obj); result.added++; }
+      else { items.push(obj); byIdentity.set(identity, [obj]); result.added++; }
       result.success++;
     });
-    await quotaRepo.replaceAll(items);
+    if (result.success) await repos.quotaRepo.replaceAll(items);
     if (result.missingPrice) {
       result.warnings.push(`${result.missingPrice} 条定额综合单价为空或为 0，生成报价时会按 0 计。`);
     }

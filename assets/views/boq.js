@@ -9,7 +9,7 @@ import { getAIConfig } from '../services/aiService.js?v=6.15';
 import { openReview } from './experience.js?v=6.15';
 import { fmtMoney, esc, openModal, closeModal, toast, scopedDom } from '../utils/dom.js?v=6.15';
 import { exportBOQExcel } from '../data/excel.js?v=6.15';
-import { calculateAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { calculateAmount, hasMissingPrice, storedLineAmount } from '../utils/costing.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { archiveEligibility, archiveBlockerText } from '../services/projectWorkflow.js?v=6.15';
 import { annotateBoqResourceAuditIssues, buildBoqResourceViewModel, renderBoqResourceReference, withBoqResourcePriceMetadata } from './boqResourceReference.js?v=6.15';
@@ -52,6 +52,12 @@ export async function render(workspace = document.getElementById('workspace')) {
   boqState.currency = proj.currency || 'CNY';
   window.__app.state.currentProjectId = proj.id;
   const routeParams = window.__app.state.routeParams || {};
+  const focusImportRow = routeParams.resetFilters && routeParams.activeId && proj.id === routeParams.projectId;
+  if (focusImportRow) {
+    Object.assign(boqState, { keyword: '', riskStatus: '', priceStatus: '', treeGroup: '', treeKeyword: '', workspaceTab: 'boq', detailCollapsed: false });
+    boqState.collapsedSourceSections.clear();
+    delete routeParams.resetFilters;
+  }
   if ((!routeParams.projectId || routeParams.projectId === proj.id) && routeParams.priceStatus) {
     boqState.priceStatus = routeParams.priceStatus;
   }
@@ -62,6 +68,7 @@ export async function render(workspace = document.getElementById('workspace')) {
     boqState.keyword = routeParams.keyword;
   }
   if ((!routeParams.projectId || routeParams.projectId === proj.id) && routeParams.activeId) boqState.activeId = routeParams.activeId;
+  if (focusImportRow) delete routeParams.activeId;
   boqState.expandedProjectIds.add(proj.id);
 
   const [allProjectBoq, versions, resourcePrices, serviceAudit] = await Promise.all([
@@ -81,6 +88,7 @@ export async function render(workspace = document.getElementById('workspace')) {
   }
   const filteredBoq = filterLines(boq);
   const pageCount = Math.max(1, Math.ceil(filteredBoq.length / BOQ_PAGE_SIZE));
+  if (focusImportRow) boqState.page = Math.max(1, 1 + Math.floor(filteredBoq.findIndex(line => line.id === boqState.activeId) / BOQ_PAGE_SIZE));
   if (boqState.page > pageCount) boqState.page = pageCount;
   if (boqState.page < 1) boqState.page = 1;
   const pageStart = (boqState.page - 1) * BOQ_PAGE_SIZE;
@@ -91,10 +99,10 @@ export async function render(workspace = document.getElementById('workspace')) {
   const activeRecommendations = activeLine && activeLine.lineType !== 'other_charge' ? await boqService.recommendQuota(activeLine, 4) : [];
   const activeQuotaRelations = activeLine ? await projectBoqQuotaRelationRepo.byBoqLine(activeLine.id) : [];
   const librarySource = activeLine?.boqLibraryItemId ? await boqLibraryRepo.findById(activeLine.boqLibraryItemId) : null;
-  const totalCost = boq.reduce((s, b) => s + (b.amount || 0), 0);
+  const totalCost = boq.reduce((s, b) => s + storedLineAmount(b), 0);
   const missingPriceCount = boq.filter(b => hasMissingPrice(b.unitPrice)).length;
   const selectedCount = boq.filter(b => boqState.selectedIds.has(b.id)).length;
-  const selectedTotal = boq.filter(b => boqState.selectedIds.has(b.id)).reduce((s, b) => s + (b.amount || 0), 0);
+  const selectedTotal = boq.filter(b => boqState.selectedIds.has(b.id)).reduce((s, b) => s + storedLineAmount(b), 0);
   const categories = groupByCategory(boq);
   const workbench = boqWorkbenchStatus(proj, boq, versions, { selectedCount, selectedTotal, imported: routeParams.imported && (!routeParams.projectId || routeParams.projectId === proj.id) });
 
@@ -370,7 +378,7 @@ function renderBoqTableRows(lines, pageStart = 0, summaryLines = lines) {
   let activeLines = [];
   const closeSection = () => {
     if (!activeKey || !activeLines.length) return;
-    const subtotal = activeLines.reduce((sum, line) => sum + Number(line.amount || 0), 0);
+    const subtotal = activeLines.reduce((sum, line) => sum + storedLineAmount(line), 0);
     const missing = activeLines.filter(line => hasMissingPrice(line.unitPrice)).length;
     html += `<tr class="border-b border-slate-200 bg-slate-50/70 text-xs">
       <td colspan="10" class="px-3 py-2 text-right font-medium text-slate-500">分部小计${missing ? ` · <span class="text-amber-700">缺价 ${missing} 项</span>` : ''}</td>
@@ -418,7 +426,7 @@ function boqTableLineRow(line, index) {
     <td class="px-2 text-right tabular-nums"><input type="number" step="0.01" class="w-20 text-right bg-transparent border-0 px-0 py-1" value="${line.qty || 0}" /></td>
     <td class="px-2 text-right tabular-nums"><input type="number" step="0.01" class="w-24 text-right bg-transparent border-0 px-0 py-1 ${hasMissingPrice(line.unitPrice) ? 'text-amber-700 font-semibold' : ''}" value="${line.unitPrice || 0}" title="${hasMissingPrice(line.unitPrice) ? '综合单价为空或为 0，合价会按 0 计' : ''}" /></td>
     <td class="px-2 text-right"><input type="number" step="0.001" class="w-14 text-right bg-transparent border-0 px-0 py-1" value="${line.factor || 1}" /></td>
-    <td class="px-2 text-right tabular-nums font-semibold ${hasMissingPrice(line.unitPrice) ? 'text-amber-700' : 'text-slate-900'}" data-amount>${money(line.amount || 0)}</td>
+    <td class="px-2 text-right tabular-nums font-semibold ${hasMissingPrice(line.unitPrice) ? 'text-amber-700' : 'text-slate-900'}" data-amount>${money(storedLineAmount(line))}</td>
     <td class="px-2 text-right"><button class="text-red-600 hover:underline text-xs" data-del="${esc(line.id)}">删除</button></td>
   </tr>`;
 }
@@ -432,7 +440,7 @@ function boqMobileCard(line, index) {
   const missing = hasMissingPrice(line.unitPrice);
   return `<article class="boq-mobile-card ${line.id === boqState.activeId ? 'bg-teal-50/50' : 'bg-white'}">
     <div class="flex items-start gap-3"><input type="checkbox" class="mt-1 h-5 w-5 shrink-0" aria-label="选择${esc(line.name || '清单项')}" data-mobile-boq-select="${esc(line.id)}" ${boqState.selectedIds.has(line.id) ? 'checked' : ''} />
-      <button type="button" class="min-w-0 flex-1 text-left" data-mobile-boq-open="${esc(line.id)}"><div class="flex items-center gap-2"><span class="text-xs text-slate-400">${index}</span>${line.sourceSectionName ? `<span class="badge badge-gray">${esc(line.sourceSectionName)}</span>` : ''}${riskBadges(line)}</div><div class="mt-1 truncate font-semibold text-slate-900">${esc(line.name || '未命名清单')}</div><div class="mt-1 truncate text-xs text-slate-500">${esc(line.code || '未编码')} · ${esc(line.feature || '未填写项目特征')}</div><div class="mt-3 grid grid-cols-3 gap-2 text-xs"><span><b class="block text-slate-400 font-normal">工程量</b><span class="mt-0.5 block tabular-nums text-slate-800">${line.qty || 0} ${esc(line.unit || '')}</span></span><span><b class="block text-slate-400 font-normal">综合单价</b><span class="mt-0.5 block tabular-nums ${missing ? 'text-amber-700' : 'text-slate-800'}">${missing ? '待补价' : money(line.unitPrice)}</span></span><span class="text-right"><b class="block text-slate-400 font-normal">合价</b><span class="mt-0.5 block tabular-nums font-semibold text-slate-900">${money(line.amount || 0)}</span></span></div></button><span class="material-symbols-outlined mt-8 text-slate-400" aria-hidden="true">chevron_right</span>
+      <button type="button" class="min-w-0 flex-1 text-left" data-mobile-boq-open="${esc(line.id)}"><div class="flex items-center gap-2"><span class="text-xs text-slate-400">${index}</span>${line.sourceSectionName ? `<span class="badge badge-gray">${esc(line.sourceSectionName)}</span>` : ''}${riskBadges(line)}</div><div class="mt-1 truncate font-semibold text-slate-900">${esc(line.name || '未命名清单')}</div><div class="mt-1 truncate text-xs text-slate-500">${esc(line.code || '未编码')} · ${esc(line.feature || '未填写项目特征')}</div><div class="mt-3 grid grid-cols-3 gap-2 text-xs"><span><b class="block text-slate-400 font-normal">工程量</b><span class="mt-0.5 block tabular-nums text-slate-800">${line.qty || 0} ${esc(line.unit || '')}</span></span><span><b class="block text-slate-400 font-normal">综合单价</b><span class="mt-0.5 block tabular-nums ${missing ? 'text-amber-700' : 'text-slate-800'}">${missing ? '待补价' : money(line.unitPrice)}</span></span><span class="text-right"><b class="block text-slate-400 font-normal">合价</b><span class="mt-0.5 block tabular-nums font-semibold text-slate-900">${money(storedLineAmount(line))}</span></span></div></button><span class="material-symbols-outlined mt-8 text-slate-400" aria-hidden="true">chevron_right</span>
     </div>
   </article>`;
 }
@@ -444,7 +452,7 @@ function boqWorkbenchStatus(project, lines, versions, extra = {}) {
   const unmatched = lines.filter(line => line.lineType !== 'other_charge' && !line.quotaItemId).length;
   const priced = lines.length - missing;
   const completion = lines.length ? Math.round(priced / lines.length * 100) : 0;
-  const totalCost = lines.reduce((s, b) => s + Number(b.amount || 0), 0);
+  const totalCost = lines.reduce((s, b) => s + storedLineAmount(b), 0);
   const eligibility = archiveEligibility(project, lines, versions);
   const next = boqNextAction(project, { lines, versions, missing, zeroQty, imported: extra.imported, eligibility });
   return {
@@ -931,7 +939,7 @@ function groupByCategory(lines) {
   const map = {};
   lines.forEach(b => {
     const name = b.majorCategory || b.category || categoryGuess(b.name);
-    map[name] = (map[name] || 0) + Number(b.amount || 0);
+    map[name] = (map[name] || 0) + storedLineAmount(b);
   });
   return Object.entries(map).map(([name, amount]) => ({ name, amount })).sort((a, b) => b.amount - a.amount);
 }
@@ -957,7 +965,7 @@ function detailPanel(line, recommendations = [], librarySource = null, quotaRela
           </div>
           <div class="mt-1 text-xs text-slate-500 truncate" title="${esc(line?.name || '')}">${line ? `${esc(line.name || '')} · ${esc(groupLabel(classifyLineGroup(line)))}` : '选择一行后查看和编辑明细'}</div>
         </div>
-        <div class="shrink-0 text-right"><div class="text-[11px] text-slate-500">当前合价</div><div class="font-semibold tabular-nums text-slate-900">${line ? money(line.amount || 0) : '-'}</div></div>
+        <div class="shrink-0 text-right"><div class="text-[11px] text-slate-500">当前合价</div><div class="font-semibold tabular-nums text-slate-900">${line ? money(storedLineAmount(line)) : '-'}</div></div>
       </div>
       ${line ? `<div class="mt-3 grid grid-cols-3 gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1" role="tablist" aria-label="清单明细分类"><button data-detail-tab="content" class="${tabClass('content')}" role="tab" aria-selected="${activeTab === 'content'}" tabindex="${activeTab === 'content' ? 0 : -1}"><span class="material-symbols-outlined text-[15px]" aria-hidden="true">description</span><span class="truncate">清单内容</span></button><button data-detail-tab="pricing" class="${tabClass('pricing')}" role="tab" aria-selected="${activeTab === 'pricing'}" tabindex="${activeTab === 'pricing' ? 0 : -1}"><span class="material-symbols-outlined text-[15px]" aria-hidden="true">payments</span><span class="truncate">计价归属</span></button><button data-detail-tab="relation" class="${tabClass('relation')}" role="tab" aria-selected="${activeTab === 'relation'}" tabindex="${activeTab === 'relation' ? 0 : -1}"><span class="material-symbols-outlined text-[15px]" aria-hidden="true">${line.lineType === 'other_charge' ? 'account_balance_wallet' : 'link'}</span><span class="truncate">${line.lineType === 'other_charge' ? '费用口径' : '定额关联'}</span></button></div>` : ''}
     </div>`;
@@ -1030,7 +1038,7 @@ function detailPanel(line, recommendations = [], librarySource = null, quotaRela
             </div>
             <div class="rounded border border-slate-200 bg-slate-50 px-3 py-1.5 text-right">
               <div class="text-[11px] text-slate-500">当前合价</div>
-              <div class="mt-0.5 font-semibold tabular-nums text-slate-900">${money(line.amount || 0)}</div>
+              <div class="mt-0.5 font-semibold tabular-nums text-slate-900">${money(storedLineAmount(line))}</div>
             </div>
           </div>
           <div class="grid grid-cols-2 gap-3">
@@ -1125,10 +1133,10 @@ function bindRowEvents(tr, projectId) {
     });
     const fresh = await boqRepo.all();
     const b = fresh.find(x => x.id === id);
-    if (b) amtCell.textContent = money(b.amount || 0);
+    if (b) amtCell.textContent = money(storedLineAmount(b));
     // 刷新合计
     const lines = await boqService.listByProject(projectId);
-    const total = lines.reduce((s, b) => s + (b.amount || 0), 0);
+    const total = lines.reduce((s, b) => s + storedLineAmount(b), 0);
     const totalCell = document.getElementById('boqTotal');
     if (totalCell) totalCell.textContent = money(total);
   };
@@ -1294,7 +1302,7 @@ async function showAiMissingPrices(projectId) {
     toast('当前项目没有缺单价清单', 'success');
     return;
   }
-  const before = lines.reduce((sum, line) => sum + Number(line.amount || 0), 0);
+  const before = lines.reduce((sum, line) => sum + storedLineAmount(line), 0);
   const delta = rows.reduce((sum, row) => {
     const line = lines.find(item => item.id === row.lineId);
     return sum + calculatePreviewAmount(line, row.suggestedPrice);
@@ -1451,8 +1459,8 @@ function batchAdjust(selectedOnly = false) {
   };
 }
 
-function saveVersion(projectId) {
-  const name = defaultVersionName();
+function saveVersion(projectId, original = null) {
+  const name = original ? `${original.name} · 校正` : defaultVersionName();
   openModal('保存报价版本', `
     <div class="space-y-3 text-sm">
       <div>
@@ -1467,7 +1475,8 @@ function saveVersion(projectId) {
       <label class="block">版本名称
         <input id="ver_name" class="mt-1 w-full border rounded px-2 py-1.5" value="${esc(name)}" />
       </label>
-      <label class="block">备注
+      ${original ? `<p class="text-sm">使用当前工作稿另存校正版本，关联原快照「${esc(original.name)}」。</p>` : ''}
+      <label class="block">${original ? '校正依据（原始表格、行号及原因）' : '备注'}
         <textarea id="ver_note" rows="3" class="mt-1 w-full border rounded px-2 py-1.5" placeholder="例如：调整设备单价后提交业主"></textarea>
       </label>
       <div class="text-xs text-gray-500">版本保存为不可变快照；后续修改当前清单不会影响已保存版本。</div>
@@ -1495,9 +1504,11 @@ function saveVersion(projectId) {
     toast(result.summary || '已生成版本说明', 'success');
   };
   document.getElementById('ver_save').onclick = async () => {
+    const note = document.getElementById('ver_note').value;
+    if (original && !note.trim()) return toast('请填写校正依据', 'error');
     const version = await versionService.createFromCurrent(projectId, {
       name: document.getElementById('ver_name').value,
-      note: document.getElementById('ver_note').value,
+      note, correctsVersionId: original?.id,
     });
     closeModal();
     toast(`已保存版本：${version.name}，${version.lineCount} 条，${money(version.totalCost)}`, 'success');
@@ -1554,11 +1565,12 @@ async function manageVersions(projectId) {
                 <td class="px-2 text-right tabular-nums">${money(v.totalCost || 0)}</td>
                 <td class="px-2 text-right tabular-nums">${v.lineCount || 0}</td>
                 <td class="px-2 text-right tabular-nums">${v.missingPriceCount ? `<span class="badge badge-yellow">${v.missingPriceCount}</span>` : '0'}</td>
-                <td class="px-2 text-gray-500 truncate" title="${esc(v.note || '')}">${esc(v.note || '-')}</td>
+                <td class="px-2 text-gray-500 truncate" title="${esc(v.note || '')}">${esc(v.correctsVersionId ? `校正自「${v.originalVersionName || v.correctsVersionId}」 · ${v.note || ''}` : v.note || '-')}</td>
                 <td class="px-2 text-right whitespace-nowrap">
                   <button class="text-teal-700 hover:underline text-xs" data-view-ver="${v.id}">查看</button>
                   <button class="text-emerald-700 hover:underline text-xs ml-2" data-review-ver="${v.id}">复盘</button>
                   <button class="text-blue-700 hover:underline text-xs ml-2" data-restore-ver="${v.id}">恢复</button>
+                  <button class="text-teal-700 hover:underline text-xs ml-2" data-correct-ver="${esc(v.id)}">另存校正版本</button>
                   <button class="text-red-600 hover:underline text-xs ml-2" data-del-ver="${v.id}">删除</button>
                 </td>
               </tr>
@@ -1580,6 +1592,7 @@ async function manageVersions(projectId) {
     const version = await versionService.get(btn.dataset.viewVer);
     if (version) viewVersion(version, projectId);
   });
+  document.querySelectorAll('[data-correct-ver]').forEach(btn => btn.onclick = () => saveVersion(projectId, versions.find(v => v.id === btn.dataset.correctVer)));
   document.querySelectorAll('[data-review-ver]').forEach(btn => btn.onclick = () => {
     openReview({ projectId, versionId: btn.dataset.reviewVer, sourceType: 'version_saved' });
   });
@@ -1734,7 +1747,7 @@ function renderLinesTable(lines) {
             <td class="px-2 text-right tabular-nums">${fmtNumber(line.qty)}</td>
             <td class="px-2 text-right tabular-nums">${hasMissingPrice(line.unitPrice) ? '<span class="badge badge-yellow">缺单价</span>' : money(line.unitPrice)}</td>
             <td class="px-2 text-right tabular-nums">${fmtNumber(line.factor)}</td>
-            <td class="px-2 text-right tabular-nums">${money(line.amount || 0)}</td>
+            <td class="px-2 text-right tabular-nums">${money(storedLineAmount(line))}</td>
           </tr>
         `).join('') || `<tr><td colspan="9" class="py-8 text-center text-gray-400">该版本没有清单项</td></tr>`}
       </tbody>
@@ -1759,7 +1772,9 @@ function versionSummary(label, value) {
 }
 
 function lineRowText(line) {
-  return `${line.name || '未命名'}｜${fmtNumber(line.qty)} ${line.unit || ''} × ${money(line.unitPrice || 0)} × ${fmtNumber(line.factor)} = ${money(line.amount || 0)}`;
+  if (line.amountRule === 'sourceAmount' && line.sourceAmount != null) return `${line.name || '未命名'}｜源表合价 ${money(storedLineAmount(line))}`;
+  if (storedLineAmount(line) !== calculateAmount(line.qty, line.unitPrice, line.factor)) return `${line.name || '未命名'}｜已存合价 ${money(storedLineAmount(line))}`;
+  return `${line.name || '未命名'}｜${fmtNumber(line.qty)} ${line.unit || ''} × ${money(line.unitPrice || 0)} × ${fmtNumber(line.factor)} = ${money(storedLineAmount(line))}`;
 }
 
 function formatTime(iso) {

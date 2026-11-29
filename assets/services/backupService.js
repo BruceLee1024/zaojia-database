@@ -264,6 +264,16 @@ function validateBusinessSemantics(stores) {
       validateRecordReferences(record, `数据表 ${store}`);
     }
   }
+  for (const batch of stores.import_batches) {
+    const types = ['project_boq', 'boq_library', 'boq_quota_bundle', 'quota', 'material', 'equipment'];
+    if (!types.includes(batch.targetType) || !Array.isArray(batch.rows) || !isRecord(batch.counts) || !isRecord(batch.phases)
+      || !Array.isArray(batch.warnings) || !Array.isArray(batch.mirrorStores) || batch.mirrorStores.some(store => !BACKUP_STORES.includes(store))) {
+      throw backupError('BACKUP_SEMANTIC_INVALID', `批次 ${batch.id} 的目标、报告或存储状态无效。`);
+    }
+    if (['awaiting_write', 'rolled_back'].includes(batch.phases.business) && (!Array.isArray(batch.retryInput?.rows) || !isRecord(batch.options))) {
+      throw backupError('BACKUP_SEMANTIC_INVALID', `批次 ${batch.id} 缺少待恢复的写入资料。`);
+    }
+  }
   for (const record of stores.resource_items) validateCanonicalId(record.id, '资源 ID');
   for (const price of stores.resource_prices) {
     validateCanonicalId(price.id, '价格 ID');

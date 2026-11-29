@@ -1,14 +1,17 @@
 import { buildImportColumnMapping } from './importMappingService.js?v=6.15&build=20261127r1';
 import { getImportSchema, normalizeImportNumber, normalizeImportValue } from './importSchemaService.js?v=6.15&build=20261127r1';
 import { boqService } from './boqService.js?v=6.15';
-import { assertProjectEditableById } from './projectLockService.js?v=6.15';
 import { boqLibraryService } from './boqLibraryService.js?v=6.15&build=20261127r1';
 import { quotaService } from './quotaService.js?v=6.15&build=20261117c';
 import { resourceImportService } from './resourceImportService.js?v=6.15&build=20261127r1';
-import { dataEngineService } from './dataEngineService.js?v=6.15';
+import { importWorkspace } from '../data/importRepository.js?v=6.15';
+import { getDataProfile } from '../data/storage.js?v=6.15';
+import { commitBatch, recoverBatch } from './importBatchService.js?v=6.15';
 import { groupBundleRows, importBoqQuotaBundle, normalizeBundleLayer } from './boqQuotaBundleImportService.js?v=6.15&build=20261127r1';
 import { calculateAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
+
+import { quotaIdentity, libraryIdentity } from './importIdentity.js?v=6.15';
 
 export function analyzeImport(regions = [], {
   targetType = 'project_boq', mappings = {}, fixedValues = {}, amountRule = 'calculated', selectedRegionIds = null,
@@ -124,6 +127,7 @@ export function analyzeImport(regions = [], {
     });
     analyzedRegions.push({ ...region, mapping, fieldState, regionKind });
   });
+  const duplicateCount = blockDuplicateImportRows(outputRows, targetType);
   if (bundleImport) {
     const { orphans } = groupBundleRows(bundleDomainRows(outputRows));
     const orphanIds = new Set(orphans.map(row => row.id));
@@ -133,7 +137,6 @@ export function analyzeImport(regions = [], {
       row.importable = false;
     }
   }
-  const duplicateCount = blockDuplicateImportRows(outputRows, targetType);
   const issues = collectRowIssues(outputRows);
   return {
     targetType,
@@ -153,10 +156,10 @@ export function analyzeImport(regions = [], {
   };
 }
 
-export async function reviewResourceImport(preview) {
+export async function reviewResourceImport(preview, repos) {
   const eligibleRows = preview.rows.filter(row => row.importable);
   if (!eligibleRows.length) return preview;
-  const check = await resourceImportService.preview(eligibleRows.map(row => resourceRowForDomain(row.data)), preview.targetType);
+  const check = await resourceImportService.preview(eligibleRows.map(row => resourceRowForDomain(row.data)), preview.targetType, repos);
   let index = 0;
   const rows = preview.rows.map(row => {
     if (!row.importable) return row;
@@ -166,7 +169,7 @@ export async function reviewResourceImport(preview) {
     return {
       ...row,
       importable: !errors.length,
-      resourceAction: resourceRow.action,
+      resourceAction: resourceRow.action, baseImportable: true,
       issues: [...row.issues, ...errors, ...priceIssues],
     };
   });
@@ -195,58 +198,91 @@ function summarizeRows(rows, issues) {
   return { total: rows.length, valid, invalid: rows.length - valid, warnings, errors: issues.length - warnings };
 }
 
-export async function commitImport(preview, options = {}) {
+export function commitImport(preview, options) {
+  return commitBatch(planImport, preview, options);
+}
+
+export function recoverImportBatch(id, phase, options) {
+  return recoverBatch(planImport, id, phase, options);
+}
+
+export async function planImport(input, options = {}) {
+  const profile = options.profile || getDataProfile();
+  const workspace = importWorkspace(profile);
+  const { repos } = workspace;
+  let preview = input;
   if (!preview?.targetType || !Array.isArray(preview.rows)) throw new Error('导入预览无效');
-  const validRows = preview.rows.filter(row => row.importable).map(row => ({
-    ...row.data, sheetName: row.sheetName, sourceRowNumber: row.sourceRowNumber, sourceRowNumbers: row.sourceRowNumbers,
-  }));
-  if (!validRows.length) throw new Error('没有可导入的有效数据');
-  const sourceName = String(options.sourceName || '表格导入');
-  let domainResult;
-  const warnings = [];
-  if (preview.targetType === 'boq_quota_bundle') {
-    domainResult = await importBoqQuotaBundle(bundleDomainRows(preview.rows), { sourceName, updateQuotaPrices: options.updateExisting === true });
-  } else if (preview.targetType === 'project_boq') {
-    if (!options.projectId) throw new Error('请选择导入项目');
-    await assertProjectEditableById(options.projectId);
-    domainResult = await boqService.importLines(options.projectId, validRows.map(row => ({ ...row, projectId: options.projectId })), { mode: options.mode === 'replace' ? 'replace' : 'append', amountRule: preview.amountRule });
-    try {
-      await dataEngineService.ingestBOQ(options.projectId, { sourceType: 'unified_table_import', sourceId: sourceName });
-    } catch (error) {
-      warnings.push(`清单已写入，但数据沉淀索引更新失败：${error.message || '未知错误'}`);
-    }
-  } else if (preview.targetType === 'boq_library') {
-    domainResult = await boqLibraryService.importRows(validRows, { updateExisting: options.updateExisting !== false });
-  } else if (preview.targetType === 'quota') {
-    domainResult = await quotaService.importRows(validRows, { updateExisting: options.updateExisting !== false });
-  } else if (preview.targetType === 'material' || preview.targetType === 'equipment') {
-    const resourcePreview = await resourceImportService.preview(validRows.map(resourceRowForDomain), preview.targetType);
-    domainResult = await resourceImportService.commit(resourcePreview, { updateExisting: options.updateExisting !== false });
-    if (domainResult.counts?.pricesPending) warnings.push(`${domainResult.counts.pricesPending} 条价格未作为有效价格写入，已标记为待确认`);
-  } else {
-    throw new Error('不支持的导入目标');
+  const resource = ['material', 'equipment'].includes(preview.targetType);
+  if (resource) {
+    const rows = input.rows.map(row => row.baseImportable ? { ...row, importable: true,
+      issues: row.issues.filter(issue => !['resource_identity', 'resource_price_pending'].includes(issue.code)) } : row);
+    preview = await reviewResourceImport({ ...input, rows }, repos);
   }
-  for (const warning of domainResult.warnings || []) warnings.push(warning);
-  const writeCounts = domainCounts(domainResult, preview.targetType, validRows.length);
-  const counts = {
-    ...preview.counts,
-    ...writeCounts,
-    total: preview.rows.length,
-    invalid: preview.rows.length - validRows.length,
-    attempted: validRows.length,
-    notWritten: preview.rows.length - writeCounts.committed,
-    conflict: writeCounts.conflict + preview.rows.filter(row => row.resourceAction === 'conflict').length,
-  };
+  const validRows = preview.rows.filter(row => row.importable).map(row => ({
+    ...row.data, rowId: row.id, regionId: row.regionId, sheetName: row.sheetName, sourceRowNumber: row.sourceRowNumber, sourceRowNumbers: row.sourceRowNumbers,
+  }));
+  const sourceName = String(options.sourceName || '表格导入');
+  const batchId = options.batchId;
+  const updateExisting = preview.targetType === 'boq_quota_bundle' ? options.updateExisting === true : options.updateExisting !== false;
+  const domainOptions = { repos, choices: options.choices || {}, updateExisting };
+  let domainResult = { rows: [], success: 0 };
+  const warnings = [];
+  if (validRows.length) {
+    switch (preview.targetType) {
+      case 'boq_quota_bundle':
+        domainResult = await importBoqQuotaBundle(bundleDomainRows(preview.rows), { sourceName, repos, choices: domainOptions.choices, updateQuotaPrices: updateExisting });
+        break;
+      case 'project_boq':
+        if (!options.projectId) throw new Error('请选择导入项目');
+        domainResult = await boqService.importLines(options.projectId, validRows.map(({ rowId, ...row }) => ({ ...row, sourceName })),
+          { mode: options.mode, amountRule: preview.amountRule, batchId, repos });
+        break;
+      case 'boq_library':
+        domainResult = await boqLibraryService.importRows(validRows, domainOptions);
+        break;
+      case 'quota':
+        domainResult = await quotaService.importRows(validRows, domainOptions);
+        break;
+      case 'material':
+      case 'equipment': {
+        const check = await resourceImportService.preview(validRows.map(resourceRowForDomain), preview.targetType, repos);
+        domainResult = await resourceImportService.commit(check, domainOptions);
+        if (domainResult.counts.pricesPending) warnings.push(`${domainResult.counts.pricesPending} 条价格缺少依据，已标记为待确认`);
+        break;
+      }
+      default: throw new Error('不支持的导入目标');
+    }
+  }
+  warnings.push(...(domainResult.warnings || []));
+  const rows = mergeCommitRows(preview.rows, domainResult, preview.targetType);
+  const committed = rows.filter(row => ['created', 'updated'].includes(row.status) || row.priceStatus === 'created').length;
+  const pending = resource ? rows.filter(row => row.priceStatus === 'pending').length
+    : preview.rows.filter(row => row.importable && ['project_boq', 'quota'].includes(preview.targetType) && row.data.priceMissing).length;
+  const counts = { ...preview.counts, total: rows.length, committed, invalid: rows.length - validRows.length,
+    attempted: validRows.length, notWritten: rows.length - committed, pending,
+    added: rows.filter(row => row.status === 'created').length,
+    updated: rows.filter(row => row.status === 'updated').length,
+    duplicate: rows.filter(row => row.status === 'skipped').length,
+    conflict: rows.filter(row => ['conflict', 'error'].includes(row.status)).length };
   const needsReview = warnings.length > 0 || counts.notWritten > 0 || counts.pending > 0;
-  return {
-    targetType: preview.targetType,
-    sourceName,
-    outcome: needsReview ? 'success_with_warnings' : 'success',
-    warnings,
-    counts,
-    domainResult,
-    rows: mergeCommitRows(preview.rows, domainResult, preview.targetType),
-  };
+  const { rows: domainRows, lines, replacedIds, ...summary } = domainResult;
+  const report = { targetType: preview.targetType, sourceName, outcome: needsReview ? 'success_with_warnings' : 'success',
+    projectId: options.projectId || '', mode: options.mode || 'append', amountRule: preview.amountRule, updateExisting: domainOptions.updateExisting,
+    regions: (preview.regions || []).map(r => ({ id: r.id, sheetName: r.sheetName,
+      label: `表头第 ${r.headerStart + (r.rowOffset || 0) + 1}–${r.headerEnd + (r.rowOffset || 0) + 1} 行` })),
+    counts, rows, warnings, domainResult: summary };
+  // Newly allocated IDs change on each rehearsal. Keep the identities of existing targets
+  // and the before/after values the user is accepting.
+  const originalIds = new Set(Object.values(workspace.before).flatMap(records => records.map(record => record.id)));
+  const replaced = replacedIds?.length ? new Set(replacedIds) : null;
+  const basis = { profile, targetType: report.targetType, projectId: report.projectId, mode: report.mode, amountRule: report.amountRule,
+    updateExisting: report.updateExisting, previousTotal: summary.previousTotal, totalCost: summary.totalCost,
+    inputs: preview.rows.map(row => row.data),
+    removed: replaced ? workspace.before.project_boq.filter(line => replaced.has(line.id)) : [],
+    rows: rows.map(({ targetId, relationId, priceId, id, ...row }) => [id, originalIds.has(targetId) ? targetId : '', originalIds.has(priceId) ? priceId : '', row]) };
+  const bytes = new TextEncoder().encode(JSON.stringify(basis));
+  const signature = !globalThis.crypto?.subtle ? JSON.stringify(basis) : Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join('');
+  return { preview, report, workspace, signature };
 }
 
 function blockDuplicateImportRows(rows, targetType) {
@@ -274,12 +310,8 @@ function blockDuplicateImportRows(rows, targetType) {
 }
 
 function importIdentity(data = {}, targetType = '') {
-  const part = value => String(value ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
-  if (targetType === 'quota') return ['quota', part(data.specialty), part(data.name), part(data.feature)].join('|');
-  if (targetType === 'boq_library') {
-    const code = part(data.code);
-    return code ? `boq-library|code|${code}` : ['boq-library', part(data.name), part(data.feature), part(data.unit)].join('|');
-  }
+  if (targetType === 'quota') return quotaIdentity(data);
+  if (targetType === 'boq_library' || (targetType === 'boq_quota_bundle' && data.rowKind === 'boq')) return libraryIdentity(data);
   return '';
 }
 
@@ -290,47 +322,18 @@ function bundleDomainRows(rows) {
   }));
 }
 
-function domainCounts(result = {}, targetType, attempted) {
-  if (targetType === 'material' || targetType === 'equipment') {
-    const committed = (result.rows || []).filter(row => ['created', 'updated'].includes(row.status) || row.priceStatus === 'created').length;
-    return {
-      committed,
-      added: Number(result.counts?.resourcesCreated || 0),
-      updated: Number(result.counts?.resourcesUpdated || 0),
-      duplicate: Number(result.counts?.resourcesSkipped || 0),
-      pending: Number(result.counts?.pricesPending || 0),
-      conflict: Number(result.counts?.errors || 0),
-    };
-  }
-  const committed = Number(result.success ?? attempted);
-  return {
-    committed,
-    added: targetType === 'project_boq' ? committed : Number(result.added || 0),
-    updated: Number(result.updated || 0),
-    duplicate: Number(result.skipped || 0),
-    pending: Number(result.missingPrice || 0),
-    conflict: Number(result.failed || 0),
-  };
-}
-
 export function mergeCommitRows(previewRows = [], domainResult = {}, targetType = '') {
   let domainIndex = 0;
   const domainRows = new Map((domainResult.rows || []).map(row => [Number(row.index), row]));
   return previewRows.map(row => {
-    const source = { id: row.id, sheetName: row.sheetName, sourceRowNumber: row.sourceRowNumber, sourceRowNumbers: row.sourceRowNumbers, name: row.data?.name || '' };
-    if (!row.importable) return { ...source, status: 'invalid', issues: row.issues };
+    const source = { id: row.id, regionId: row.regionId, sheetName: row.sheetName, sourceRowNumber: row.sourceRowNumber,
+      sourceRowNumbers: row.sourceRowNumbers || [row.sourceRowNumber], name: row.data?.name || '', code: row.data?.code || '' };
+    if (!row.importable) return { ...source, status: row.resourceAction === 'conflict' ? 'error' : 'invalid', issues: row.issues || [] };
     const result = domainRows.get(domainIndex++);
-    if (targetType !== 'material' && targetType !== 'equipment') {
-      return { ...source, status: result?.status || 'committed', issues: [...row.issues, ...(result?.issues || [])] };
-    }
+    const { errors, index, resourceId, ...action } = result || {};
     const issues = (row.issues || []).filter(issue => issue.code !== 'resource_price_pending');
-    const severity = result?.priceStatus === 'pending' ? 'warning' : 'error';
-    return {
-      ...source,
-      status: result?.status || 'uncertain',
-      priceStatus: result?.priceStatus || 'none',
-      issues: [...issues, ...(result?.errors || []).map(message => ({ severity, message }))],
-    };
+    return { ...source, ...action, targetId: action.targetId || resourceId || '', status: action.status || 'uncertain',
+      issues: [...issues, ...(action.issues || []), ...(errors || []).map(message => ({ severity: action.priceStatus === 'pending' ? 'warning' : 'error', message }))] };
   });
 }
 
@@ -348,7 +351,7 @@ function normalizeTargetRow(values, targetType, amountRule, context = {}) {
       const sourceAmount = Number(values.amount || 0);
       return {
         code: values.code || '', name: split.name, feature: split.feature, unit: '项', qty: 1, factor: 1,
-        unitPrice: sourceAmount, amount: sourceAmount, priceMissing: !(sourceAmount > 0),
+        unitPrice: sourceAmount, amount: sourceAmount, amountRule, sourceAmount: values.amount, priceMissing: !(sourceAmount > 0),
         lineType: 'other_charge', sourceTableKind: 'other_charge_summary',
         chargeType: classifyOtherCharge(split.name), sourceAmountProvided: values.amount !== null,
         process: values.process || '', structureGroup: 'other', sourceSectionName: '其他项目费',
@@ -360,6 +363,7 @@ function normalizeTargetRow(values, targetType, amountRule, context = {}) {
     const unitPrice = amountRule === 'deriveUnitPrice' && !sourcePrice && qty > 0 && sourceAmount > 0 ? sourceAmount / qty : sourcePrice;
     return {
       code: values.code || '', name: split.name, feature: split.feature, unit: values.unit || '', qty, factor: 1, unitPrice,
+      amountRule, sourceAmount, sourceAmountProvided: sourceAmount !== null,
       amount: amountRule === 'sourceAmount' && sourceAmount !== null ? sourceAmount : calculateAmount(qty, unitPrice, 1),
       laborAmount: Number(values.laborAmount || 0), machineAmount: Number(values.machineAmount || 0),
       provisionalAmount: Number(values.provisionalAmount || 0),

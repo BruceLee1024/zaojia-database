@@ -4,10 +4,13 @@ import { buildHeaderTree, buildImportRows, detectImportRegions } from '../data/i
 import { buildImportColumnMapping } from '../services/importMappingService.js?v=6.15&build=20261127r1';
 import { getImportSchema } from '../services/importSchemaService.js?v=6.15&build=20261127r1';
 import { recognizeImportColumns, recognizeImportRegion, reviewImportQuality } from '../services/aiImportRecognitionService.js?v=6.15&build=20261127r1';
-import { analyzeImport, commitImport, detectProjectBoqRegionKind, isImportFieldRequired, reviewResourceImport } from '../services/importWorkflowService.js?v=6.15&build=20261127r1';
+import { analyzeImport, commitImport, detectProjectBoqRegionKind, isImportFieldRequired, planImport, recoverImportBatch } from '../services/importWorkflowService.js?v=6.15&build=20261127r1';
 import { listMappingTemplates, markMappingTemplateUsed, saveMappingTemplate } from '../services/importMappingTemplateService.js?v=6.15';
-import { projectRepo } from '../data/repository.js?v=6.15';
-import { esc, fmt, toast } from '../utils/dom.js?v=6.15';
+import { listImportBatches, newImportBatchId } from '../data/importRepository.js?v=6.15';
+import { getDataProfile } from '../data/storage.js?v=6.15';
+import { impactDetails, impactSummary, phaseControls, rowAction } from './importReport.js?v=6.15';
+import { projectRepo, boqRepo, quotaRepo, boqLibraryRepo, resourceRepo } from '../data/repository.js?v=6.15';
+import { esc, fmt, toast, openModal } from '../utils/dom.js?v=6.15';
 
 const TARGETS = {
   'boq_quota_bundle': { label: '清单及定额组合', back: 'boq-library', backLabel: '我的清单库' },
@@ -26,7 +29,7 @@ const state = {
   templateBySignature: {}, templateNameBySignature: {}, templateScopeBySignature: {},
   csvEncoding: '', csvDelimiter: '',
   amountRule: 'calculated', importMode: 'append', updateExisting: true, issueOnly: false, issueSeverity: '', preview: null, qualityReview: null, report: null,
-  fileRead: null, mappingReview: null, previewReview: null, reportPage: 1,
+  fileRead: null, mappingReview: null, previewReview: null, reportPage: 1, previewPage: 1, sourceSheet: '', sourceNumber: '', choices: {}, recoveryPlan: null, batchId: '', impact: null, impactRows: new Map(), signature: '', notice: '', profile: '',
 };
 let activeCommit = null;
 
@@ -37,6 +40,15 @@ export function normalizeWizardStep(step, { recognition, hasSheet } = {}) {
 
 export async function render(workspace = document.getElementById('workspace')) {
   const params = window.__app?.state?.routeParams || {};
+  if (params.batchId) {
+    const report = (await listImportBatches()).find(item => item.id === params.batchId);
+    if (workspace.isInvalidated) return;
+    if (!report) { toast('当前资料库没有这条批次记录', 'error'); return window.__app.go('importer', { mode: 'hub' }); }
+    resetState(report.targetType, report.projectId, report.id, 'importer');
+    Object.assign(state, { batchId: report.id, report, step: 'result' });
+    expose(workspace);
+    return paint(workspace);
+  }
   const targetType = Object.hasOwn(TARGETS, params.targetType) ? params.targetType : 'project_boq';
   const requestedProjectId = params.projectId || window.__app?.state?.currentProjectId || '';
   const returnTo = params.returnTo === 'importer' ? 'importer' : '';
@@ -68,7 +80,7 @@ function resetState(targetType, projectId, routeSignature, returnTo) {
     templateBySignature: {}, templateNameBySignature: {}, templateScopeBySignature: {},
     csvEncoding: '', csvDelimiter: '',
     amountRule: 'calculated', importMode: 'append', updateExisting: targetType !== 'boq_quota_bundle', issueOnly: false, issueSeverity: '', preview: null, qualityReview: null, report: null,
-    fileRead: null, mappingReview: null, previewReview: null, reportPage: 1,
+    fileRead: null, mappingReview: null, previewReview: null, reportPage: 1, previewPage: 1, sourceSheet: '', sourceNumber: '', choices: {}, recoveryPlan: null, batchId: '', impact: null, impactRows: new Map(), signature: '', notice: '', profile: '',
   });
 }
 
@@ -104,11 +116,29 @@ function expose(workspace) {
         workspace.querySelector('#unifiedAmountRule')?.focus({ preventScroll: true });
       }
     },
-    setProject: value => { state.projectId = value; paint(workspace); },
-    setImportMode: value => { state.importMode = value; paint(workspace); },
-    setUpdateExisting: value => { state.updateExisting = value; },
-    setIssueOnly: value => { state.issueOnly = value; paint(workspace); },
-    setIssueSeverity: value => { state.issueSeverity = value; paint(workspace); },
+    setProject: value => { if (state.busy) return; state.projectId = value; return state.step === 'preview' ? buildPreview(workspace) : paint(workspace); },
+    setImportMode: value => { if (state.busy) return; state.importMode = value; return buildPreview(workspace); },
+    setUpdateExisting: value => { if (state.busy) return; state.updateExisting = value; return buildPreview(workspace); },
+    chooseMatch: async (id, choice) => {
+      if (state.busy) return;
+      state.choices[id] = choice;
+      if (state.step !== 'result') return buildPreview(workspace);
+      const plan = await planImport(state.report.retryInput, { ...state.report.options, choices: state.choices, profile: getDataProfile() });
+      state.recoveryPlan = { signature: plan.signature, report: plan.report };
+      return paint(workspace);
+    },
+    page: value => { state.previewPage = value; return paint(workspace); },
+    locate: () => {
+      state.sourceSheet = workspace.querySelector('#sourceSheet').value;
+      state.sourceNumber = workspace.querySelector('#sourceNumber').value;
+      state.previewPage = 1;
+      return paint(workspace);
+    },
+    source: id => showSourceRow(id),
+    openTarget: id => openTarget(id),
+    recover: phase => recover(workspace, phase),
+    setIssueOnly: value => { state.issueOnly = value; state.previewPage = 1; paint(workspace); },
+    setIssueSeverity: value => { state.issueSeverity = value; state.previewPage = 1; paint(workspace); },
     reviewQuality: () => reviewQuality(workspace),
     buildPreview: () => buildPreview(workspace),
     commit: () => commit(workspace),
@@ -262,25 +292,37 @@ function previewPanel(projects) {
   const isProjectImport = state.targetType === 'project_boq';
   const destinationReady = !isProjectImport || projects.some(project => project.id === state.projectId);
   const resourceImport = isResourceTarget(state.targetType);
-  const filteredRows = preview.rows.filter(row => (!state.issueOnly || row.issues.length) && (!state.issueSeverity || row.issues.some(issue => issue.severity === state.issueSeverity)));
-  const rows = filteredRows.slice(0, 100);
+  const filteredRows = preview.rows.filter(row => {
+    const issues = state.impactRows.get(row.id)?.issues || row.issues;
+    return (!state.issueOnly || issues.length) && (!state.issueSeverity || issues.some(issue => issue.severity === state.issueSeverity))
+      && (!state.sourceSheet || state.sourceSheet === row.sheetName) && (!state.sourceNumber || row.sourceRowNumbers?.includes(Number(state.sourceNumber)));
+  });
+  const pages = Math.max(1, Math.ceil(filteredRows.length / REVIEW_PAGE_SIZE));
+  const page = Math.max(1, Math.min(state.previewPage, pages));
+  const offset = (page - 1) * REVIEW_PAGE_SIZE;
+  const rows = filteredRows.slice(offset, offset + REVIEW_PAGE_SIZE);
+  const sheets = [...new Set(preview.rows.map(row => row.sheetName))];
   return `<section class="rounded-lg border border-slate-200 bg-white overflow-hidden">
     <header class="border-b border-slate-200 p-5">
       <h2 id="unifiedPreviewHeading" tabindex="-1" class="font-semibold text-slate-900">质量预览</h2>
-      <div class="mt-3 grid grid-cols-2 gap-2 text-xs md:grid-cols-7">${metric('数据区', preview.counts.regions)}${metric('读取明细', preview.counts.total)}${metric('可导入', preview.counts.valid, 'teal')}${metric('无效', preview.counts.invalid, 'red')}${metric('自动跳过', preview.counts.skipped)}${preview.counts.duplicates ? metric('文件内重复', preview.counts.duplicates, 'red') : ''}${resourceImport ? metric('价格待确认', preview.counts.pending, 'amber') : metric('警告', preview.counts.warnings, 'amber')}</div>
-      <div class="mt-3 flex flex-wrap items-center gap-3 text-xs"><label><input type="checkbox" ${state.issueOnly ? 'checked' : ''} onchange="window.__aiImport.setIssueOnly(this.checked)"> 只看问题行</label><label>问题级别<select onchange="window.__aiImport.setIssueSeverity(this.value)" class="ml-2 h-8 border border-slate-300 bg-white px-2"><option value="">全部</option><option value="error" ${state.issueSeverity === 'error' ? 'selected' : ''}>错误</option><option value="warning" ${state.issueSeverity === 'warning' ? 'selected' : ''}>警告</option></select></label><button onclick="window.__aiImport.back()" class="text-teal-700 hover:underline">返回修改映射</button><span class="text-slate-400">当前显示 ${rows.length}${filteredRows.length > rows.length ? ` / ${filteredRows.length}` : ''} 行</span></div>
+      <div class="mt-3 grid grid-cols-2 gap-2 text-xs md:grid-cols-7">${metric('数据区', preview.counts.regions)}${metric('读取明细', preview.counts.total)}${metric('字段校验通过', preview.counts.valid, 'teal')}${metric('无效', preview.counts.invalid, 'red')}${metric('自动跳过', preview.counts.skipped)}${preview.counts.duplicates ? metric('文件内重复', preview.counts.duplicates, 'red') : ''}${resourceImport ? metric('价格待确认', preview.counts.pending, 'amber') : metric('警告', preview.counts.warnings, 'amber')}</div>
+      <div class="mt-3 flex flex-wrap items-center gap-3 text-xs"><label><input type="checkbox" ${state.issueOnly ? 'checked' : ''} onchange="window.__aiImport.setIssueOnly(this.checked)"> 只看问题行</label><label>问题级别<select onchange="window.__aiImport.setIssueSeverity(this.value)" class="ml-2 h-8 border border-slate-300 bg-white px-2"><option value="">全部</option><option value="error" ${state.issueSeverity === 'error' ? 'selected' : ''}>错误</option><option value="warning" ${state.issueSeverity === 'warning' ? 'selected' : ''}>警告</option></select></label><button onclick="window.__aiImport.back()" class="text-teal-700 hover:underline">返回修改映射</button><label>工作表 <select id="sourceSheet" onchange="window.__aiImport.locate()" class="h-8 border px-2"><option value="">全部</option>${sheets.map(sheet => `<option ${state.sourceSheet === sheet ? 'selected' : ''}>${esc(sheet)}</option>`).join('')}</select></label>
+      <label>原行号 <input id="sourceNumber" type="number" min="1" value="${esc(state.sourceNumber)}" onchange="window.__aiImport.locate()" class="h-8 w-20 border px-2"></label>
+      <span>${filteredRows.length} 行 · 第 ${page} / ${pages} 页</span>${pages > 1 ? `<button type="button" ${page === 1 ? 'disabled' : ''} onclick="window.__aiImport.page(${page - 1})" class="text-teal-700 disabled:opacity-40">上一页</button><button type="button" ${page === pages ? 'disabled' : ''} onclick="window.__aiImport.page(${page + 1})" class="text-teal-700 disabled:opacity-40">下一页</button>` : ''}
+      </div>
+      ${state.notice ? `<p role="alert" class="mt-3 text-amber-800">${esc(state.notice)}</p>` : ''}
       ${isProjectImport ? hierarchyPreviewNotice(preview) : ''}
       ${state.targetType === 'boq_quota_bundle' ? '<div class="mt-3 rounded border border-teal-200 bg-teal-50 px-3 py-2 text-xs text-teal-800">清单行作为父项；后续定额行将写入定额库，并通过独立关系记录挂到该清单。相同定额可以被其他清单继续引用。</div>' : ''}
       ${resourceImport && preview.counts.pending ? '<p class="mt-3 text-xs text-amber-800">价格待确认时，可先导入资源主数据。</p>' : ''}
       ${!resourceImport && preview.issues.length ? warningBox(preview.issues.slice(0, 20).map(issue => `${issue.sheetName} 第 ${issue.sourceRowNumber} 行：${issue.message}`)) : ''}
     </header>
     <div class="max-h-[480px] overflow-auto"><table class="w-full ${resourceImport ? 'min-w-[600px]' : 'min-w-[760px]'} text-xs">
-      <thead class="sticky top-0 bg-slate-50 text-left text-slate-500"><tr><th class="p-2">来源</th><th class="p-2">名称</th><th class="p-2">单位</th>${resourceImport ? '' : '<th class="p-2 text-right">数量/默认量</th>'}<th class="p-2 text-right">单价</th>${isProjectImport ? '<th class="p-2 text-right">合价</th>' : ''}<th class="p-2">检查</th></tr></thead>
+      <thead class="sticky top-0 bg-slate-50 text-left text-slate-500"><tr><th class="p-2">来源</th><th class="p-2">名称</th><th class="p-2">单位</th>${resourceImport ? '' : '<th class="p-2 text-right">数量/默认量</th>'}<th class="p-2 text-right">单价</th>${isProjectImport ? '<th class="p-2 text-right">合价</th>' : ''}<th class="p-2">检查</th><th class="p-2">写入动作</th></tr></thead>
       <tbody>${previewRowsHtml(rows, { isProjectImport, resourceImport })}</tbody>
     </table></div>
     <footer class="border-t border-slate-200 bg-slate-50 p-4"><div class="grid gap-4 lg:grid-cols-[1fr_auto]">
-      <fieldset class="min-w-0" ${state.busy ? 'disabled' : ''}><legend class="sr-only">写入选项</legend>${commitOptions(projects)}</fieldset>
-      <div class="flex items-end gap-2"><button onclick="window.__aiImport.back()" ${state.busy ? 'disabled' : ''} class="h-9 px-3 border border-slate-300 bg-white text-sm disabled:opacity-40">返回映射</button><button onclick="window.__aiImport.commit()" ${preview.counts.valid && destinationReady && !state.busy ? '' : 'disabled'} class="h-9 px-4 brand-bg text-white text-sm disabled:opacity-40">${state.busy ? '导入中…' : `确认导入 ${preview.counts.valid} 行`}</button></div>
+      <fieldset class="min-w-0" ${state.busy ? 'disabled' : ''}><legend class="sr-only">写入选项</legend>${commitOptions(projects)}${impactSummary(state.impact)}</fieldset>
+      <div class="flex items-end gap-2"><button onclick="window.__aiImport.back()" ${state.busy ? 'disabled' : ''} class="h-9 px-3 border border-slate-300 bg-white text-sm disabled:opacity-40">返回映射</button><button onclick="window.__aiImport.commit()" ${state.impact && preview.counts.valid && destinationReady && !state.busy && !state.impact.rows.some(row => row.status === 'conflict') ? '' : 'disabled'} class="h-9 px-4 brand-bg text-white text-sm disabled:opacity-40">${state.busy ? '导入中…' : `确认导入 ${state.impact?.counts.committed ?? 0} 行`}</button></div>
     </div></footer>
   </section>`;
 }
@@ -301,18 +343,18 @@ function previewRowsHtml(rows, { isProjectImport, resourceImport }) {
     const badge = bundle ? `<span class="badge ${child ? 'badge-yellow' : 'badge-blue'}">${child ? '定额' : '清单'}</span>` : '';
     const section = isProjectImport && row.data.sourceSectionName ? `<div class="mt-1 text-[11px] font-normal text-slate-500">${esc([row.data.sourceSectionCode, row.data.sourceSectionName].filter(Boolean).join(' '))}</div>` : '';
     const price = row.data.unitPriceProvided === false && resourceImport ? '-' : row.data.unitPrice ?? row.data.priceTotal ?? '-';
-    const messages = row.issues.map(issue => issue.message);
+    const messages = (state.impactRows.get(row.id)?.issues || row.issues).map(issue => issue.message);
     if (row.issues.some(issue => issue.code === 'resource_price_pending')) messages.unshift('价格待确认');
     const action = { create: '可新增资源', update: '匹配已有资源', duplicate: '同批已有相同资源' }[row.resourceAction];
     const checkText = messages.join(' · ') || action || (child ? '关联上方最近清单' : '检查通过');
     return `<tr class="border-t ${row.importable ? child ? 'bg-amber-50/30' : '' : 'bg-red-50/50'}">
-      <td class="p-2 text-slate-500">${esc(row.sheetName)}:${sourceRowLabel(row)}</td>
+      <td class="p-2"><button type="button" class="text-teal-700 underline" onclick="window.__aiImport.source(${inlineArg(row.id)})">${esc(row.sheetName)} · 第 ${esc(sourceRowLabel(row))} 行</button></td>
       <td class="p-2 font-medium text-slate-800"><div class="flex items-center gap-2 ${child ? 'pl-5' : ''}">${child ? '<span class="text-slate-300">└</span>' : ''}${badge}<span>${esc(row.data.code || '')}${row.data.code ? ' · ' : ''}${esc(row.data.name || '-')}${section}</span></div></td>
       <td class="p-2">${esc(row.data.unit || '-')}</td>
       ${resourceImport ? '' : `<td class="p-2 text-right">${esc(row.data.qty ?? row.data.defaultQty ?? '-')}</td>`}
       <td class="p-2 text-right ${Number(price) < 0 ? 'text-amber-700 font-semibold' : ''}">${esc(price)}</td>
       ${isProjectImport ? `<td class="p-2 text-right">${fmt(row.data.amount)}</td>` : ''}
-      <td class="p-2 ${!row.importable ? 'text-red-700' : messages.length ? 'text-amber-700' : 'text-teal-700'}">${esc(checkText)}</td>
+      <td class="p-2 ${!row.importable ? 'text-red-700' : messages.length ? 'text-amber-700' : 'text-teal-700'}">${esc(checkText)}</td><td class="p-2">${impactDetails(state.impactRows.get(row.id), state.preview.schema?.fields, state.choices[row.id])}</td>
     </tr>`;
   }).join('');
 }
@@ -323,37 +365,40 @@ function sourceRowLabel(row = {}) {
 }
 
 function resultPanel(reviewOpen) {
-  const { sourceName, outcome, counts = {}, warnings = [], rows = [] } = state.report || {};
+  const batch = state.report;
+  const { sourceName, counts, rows, phases } = batch;
+  const pending = phases.business === 'awaiting_write';
+  const incomplete = phases.business !== 'committed';
+  const titles = { rolled_back: '写入已回滚', partial_recovery: '写入结果待核对', awaiting_write: '批次等待写入' };
+  const needsReview = incomplete || batch.outcome === 'success_with_warnings' || ['failed', 'pending'].includes(phases.index) || ['failed', 'pending'].includes(phases.folder);
+  const title = titles[phases.business] || (needsReview ? '导入完成，有待复核项' : '导入已完成');
+  const known = value => value == null ? '待核对' : `${value} 行`;
   const target = TARGETS[state.targetType];
   const backLabel = state.returnTo === 'importer' ? '导入资料' : target.backLabel || target.label;
-  const needsReview = outcome === 'success_with_warnings';
-  const isResourceImport = isResourceTarget(state.targetType);
-  const priceLabel = state.targetType === 'project_boq' || state.targetType === 'quota' ? '缺单价' : '待确认价格';
-  return `<section class="rounded-lg border ${needsReview ? 'border-amber-200 bg-amber-50' : 'border-teal-200 bg-teal-50'} p-6">
-    <span class="material-symbols-outlined text-4xl ${needsReview ? 'text-amber-700' : 'text-teal-700'}" aria-hidden="true">${needsReview ? 'warning' : 'check_circle'}</span>
-    <div role="status">
-      <h2 id="unifiedImportResult" tabindex="-1" class="mt-2 text-lg font-semibold text-slate-950">${needsReview ? '导入完成，有待复核项' : '导入已完成'}</h2>
-      <p class="mt-2 text-sm text-slate-700">${esc(sourceName || state.fileName)} · 读取明细 ${counts.total || 0} 行，实际写入 ${counts.committed || 0} 行，未写入 ${counts.notWritten || 0} 行。</p>
-      <p class="mt-1 text-xs text-slate-600">校验排除 ${counts.invalid || 0} 行 · 尝试写入 ${counts.attempted || 0} 行 · 自动跳过 ${counts.skipped || 0} 行</p>
-    </div>
-    <div class="mt-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-5">${metric('新增', counts.added)}${metric('更新', counts.updated)}${metric(isResourceImport ? '主数据重复/跳过' : '重复/跳过', counts.duplicate)}${metric(priceLabel, counts.pending, counts.pending ? 'amber' : 'slate')}${metric('冲突/失败', counts.conflict, counts.conflict ? 'red' : 'slate')}</div>
+  const warnings = [...batch.warnings, batch.indexError, batch.folderError, state.notice].filter(Boolean);
+  return `<section class="rounded-lg border ${needsReview ? 'border-amber-200' : 'border-teal-200'} bg-white p-6">
+    <div role="status"><h2 id="unifiedImportResult" tabindex="-1" class="text-lg font-semibold">${esc(title)}</h2>
+    <p class="mt-2 text-sm">${esc(sourceName)} · 读取明细 ${counts.total} 行，实际写入 ${pending ? '等待写入' : known(counts.committed)}，未写入 ${pending ? '等待写入' : known(counts.notWritten)}。</p>
+    <p class="mt-1 text-xs text-slate-600">校验排除 ${counts.invalid || 0} 行 · 表头、小计等结构行 ${counts.skipped || 0} 行</p></div>
+    ${phaseControls(batch, state.busy)}
+    ${!incomplete ? impactSummary(batch) : ''}
     ${warnings.length ? warningBox(warnings) : ''}
-    ${reportReviewPanel(rows, reviewOpen)}
+    ${state.recoveryPlan ? `<div class="mt-3">${impactSummary(state.recoveryPlan.report)}</div>` : ''}
+    ${reportReviewPanel(state.recoveryPlan?.report.rows || rows, reviewOpen)}
     <div class="mt-5 flex flex-wrap gap-2">
       <button id="unifiedNextImport" type="button" class="h-9 px-4 brand-bg text-white text-sm">导入下一份</button>
-      <button type="button" onclick="window.__aiImport.cancel()" class="h-9 px-4 border border-slate-300 bg-white text-slate-700 text-sm">返回${esc(backLabel)}</button>
-    </div>
-  </section>`;
+      <button type="button" onclick="window.__aiImport.cancel()" class="h-9 px-4 border border-slate-300 text-sm">返回${esc(backLabel)}</button>
+    </div></section>`;
 }
 
 function reportReviewPanel(rows, open) {
-  const reviewRows = rows.filter(row => row.issues?.length || wasSkipped(row));
+  const reviewRows = rows;
   if (!reviewRows.length) return '';
   const pages = Math.ceil(reviewRows.length / REVIEW_PAGE_SIZE);
   const page = Math.min(state.reportPage, pages);
   const offset = (page - 1) * REVIEW_PAGE_SIZE;
   return `<details id="unifiedReportReview" ${open ? 'open' : ''} class="mt-4 rounded border border-slate-200 bg-white text-sm">
-    <summary class="cursor-pointer px-3 py-2 font-medium text-slate-800">复核明细（${reviewRows.length} 行）</summary>
+    <summary class="cursor-pointer px-3 py-2 font-medium text-slate-800">逐行明细（${reviewRows.length} 行）</summary>
     <ul class="divide-y divide-slate-100 border-t border-slate-200">${reviewRows.slice(offset, offset + REVIEW_PAGE_SIZE).map(reportReviewRow).join('')}</ul>
     ${pages > 1 ? `<div class="flex flex-wrap items-center justify-end gap-2 border-t border-slate-200 px-3 py-2 text-xs text-slate-600">
       <span>第 ${page} / ${pages} 页</span>
@@ -364,19 +409,68 @@ function reportReviewPanel(rows, open) {
 }
 
 function reportReviewRow(row) {
-  const notWritten = row.status === 'invalid' || row.status === 'error' || wasSkipped(row);
-  const pending = row.priceStatus === 'pending';
-  const status = notWritten ? '未写入' : pending ? '价格待确认' : '待复核';
-  const fallback = row.priceStatus === 'skipped' ? '已有相同价格记录' : '已匹配主数据，本次跳过';
-  const reason = row.issues?.map(issue => issue.message).join(' · ') || fallback;
-  return `<li class="px-3 py-2">
-    <div class="flex flex-wrap items-baseline gap-x-2 gap-y-1 break-words"><span class="text-xs text-slate-500">${esc(row.sheetName)} · 第 ${esc(sourceRowLabel(row))} 行</span>${row.name ? `<span class="font-medium text-slate-800">${esc(row.name)}</span>` : ''}<span class="text-xs ${notWritten ? 'text-red-700' : 'text-amber-800'}">${status}</span></div>
-    <div class="mt-1 break-words text-xs text-slate-600">${notWritten && pending ? '价格待确认 · ' : ''}${esc(reason)}</div>
-  </li>`;
+  const reason = (row.issues || []).map(issue => issue.message).join(' · ');
+  const waiting = state.report.phases.business === 'awaiting_write';
+  const region = state.report.regions?.find(item => item.id === row.regionId);
+  const location = [row.sheetName, region?.label || row.regionId, `第 ${sourceRowLabel(row)} 行`].filter(Boolean).join(' · ');
+  const open = row.targetId && (row.status === 'uncertain' || (state.report.phases.business === 'committed' &&
+    (['created', 'updated', 'committed'].includes(row.status) || row.priceStatus === 'created')));
+  return `<li class="px-3 py-2"><div class="flex flex-wrap items-baseline gap-2">
+    <span class="text-xs text-slate-500">${esc(location)}</span><span class="font-medium">${esc(row.name || row.code || '')}</span>
+    <span class="text-xs">${waiting ? '预计' : ''}${esc(rowAction(row))}</span>
+    ${open ? `<button type="button" class="text-xs text-teal-700 underline" onclick="window.__aiImport.openTarget(${inlineArg(row.id)})">${row.status === 'uncertain' ? '核对目标记录' : '查看记录'}</button>` : ''}
+    </div>${reason ? `<div class="mt-1 text-xs text-slate-600">${esc(reason)}</div>` : ''}
+    ${state.recoveryPlan ? impactDetails(row, getImportSchema(state.report.targetType).fields, state.choices[row.id])
+      : row.changes?.length || row.children || row.relationId || row.price ? `<details class="mt-1 text-xs"><summary>写入详情</summary>${impactDetails(row, getImportSchema(state.report.targetType).fields, '', false)}</details>` : ''}</li>`;
 }
 
-function wasSkipped(row) {
-  return row.status === 'skipped' && row.priceStatus !== 'created';
+async function openTarget(id) {
+  if (state.report.profile !== getDataProfile()) return toast('资料库已切换，请重新打开批次');
+  const row = state.report.rows.find(item => item.id === id);
+  if (!row?.targetId) return;
+  const type = row.targetType || state.report.targetType;
+  const repo = { quota: quotaRepo, project_boq: boqRepo, boq_library: boqLibraryRepo, material: resourceRepo, equipment: resourceRepo }[type];
+  if (!repo || !await repo.findById(row.targetId)) return toast('这条记录已被覆盖或移除，批次仍保留原始行号。');
+  if (type === 'project_boq') {
+    window.__app.state.currentProjectId = state.report.projectId;
+    return window.__app.go('boq', { projectId: state.report.projectId, activeId: row.targetId, keyword: '', resetFilters: true });
+  }
+  return window.__app.go(TARGETS[type].back, { selectedId: row.targetId, keyword: '', category: '', status: '', priceStatus: '', resetFilters: true });
+}
+
+function showSourceRow(id) {
+  const row = state.preview.rows.find(item => item.id === id);
+  if (!row) return;
+  const sheet = state.workbook?.sheets.find(item => item.name === row.sheetName);
+  const region = state.preview.regions.find(item => item.id === row.regionId);
+  const lines = (row.sourceRowNumbers || [row.sourceRowNumber]).map(number => {
+    const cells = sheet?.matrix?.[number - 1 - (sheet.rowOffset || 0)] || (number === row.sourceRowNumber ? row.source?.raw : []) || [];
+    return `<tr><th class="p-2">${number}</th>${(region?.columns || []).map(column => `<td class="border p-2">${esc(cells[column.columnIndex] ?? '')}</td>`).join('')}</tr>`;
+  });
+  openModal(`${row.sheetName} · 原表第 ${sourceRowLabel(row)} 行`, `<div class="overflow-auto"><table class="text-sm"><thead><tr><th>行号</th>${(region?.columns || []).map(column => `<th class="border p-2">${esc(column.displayName)}</th>`).join('')}</tr></thead><tbody>${lines.join('')}</tbody></table></div>`);
+}
+
+async function recover(workspace, phase) {
+  if (state.busy) return;
+  const id = state.report.id;
+  state.busy = true;
+  try {
+    await paint(workspace);
+    const options = state.recoveryPlan ? { expectedSignature: state.recoveryPlan.signature, choices: state.choices } : {};
+    const batch = state.report;
+    const report = phase === 'business' && batch.receiptSaved === false && batch.phases.business === 'rolled_back'
+      ? await commitImport(batch.retryInput, { ...batch.options, ...options })
+      : await recoverImportBatch(id, phase, options);
+    if (state.report?.id === id) Object.assign(state, { report, notice: '', recoveryPlan: null });
+  } catch (error) {
+    if (state.report?.id === id) {
+      state.notice = error.message;
+      state.choices = { ...state.report.options?.choices, ...state.choices };
+      state.recoveryPlan = error.code === 'IMPORT_REVIEW_CHANGED' ? { signature: error.plan.signature, report: error.plan.report } : null;
+    }
+  } finally {
+    if (state.report?.id === id) { state.busy = false; await paint(workspace); }
+  }
 }
 
 function bindReportReview(workspace) {
@@ -414,6 +508,8 @@ async function chooseFile(workspace, file) {
   if (!file || state.busy || workspace.isInvalidated) return;
   const { targetType, projectId, routeSignature, returnTo, csvEncoding, csvDelimiter } = state;
   resetState(targetType, projectId, routeSignature, returnTo);
+  state.batchId = newImportBatchId();
+  state.profile = getDataProfile();
   const read = { workspace };
   Object.assign(state, { csvEncoding, csvDelimiter, fileRead: read, busy: true });
   try {
@@ -592,24 +688,37 @@ function buildPreview(workspace) {
   if (missing.length) return toast(`请先补齐必填映射：${[...new Set(missing)].join('、')}`, 'error');
   const preview = analyzeImport(state.regions, { targetType: state.targetType, mappings: state.mappingByRegion, fixedValues: state.fixedByRegion, amountRule: state.amountRule, selectedRegionIds: [...state.selectedRegionIds] });
   state.qualityReview = null;
-  if (isResourceTarget(preview.targetType)) return buildResourcePreview(workspace, preview);
-  state.preview = preview;
-  state.step = 'preview';
-  return paint(workspace);
+  return buildImpactPreview(workspace, preview);
 }
 
-async function buildResourcePreview(workspace, preview) {
+function importOptions() {
+  return { projectId: state.projectId, mode: state.importMode, updateExisting: state.updateExisting,
+    sourceName: state.fileName, batchId: state.batchId, choices: state.choices, profile: state.profile || getDataProfile() };
+}
+
+function showPlan(plan, notice = '') {
+  state.preview = plan.preview;
+  state.impact = plan.report;
+  state.impactRows = new Map(plan.report.rows.map(row => [row.id, row]));
+  state.signature = plan.signature;
+  state.notice = notice;
+  state.step = 'preview';
+}
+
+async function buildImpactPreview(workspace, preview) {
   const review = { workspace };
   state.previewReview = review;
   state.busy = true;
   try {
     await paint(workspace);
-    const checked = await reviewResourceImport(preview);
+    const checked = await planImport(preview, importOptions());
     if (state.previewReview !== review) return;
-    state.preview = checked;
-    state.step = 'preview';
+    showPlan(checked);
   } catch (error) {
-    if (state.previewReview === review) toast(`资料校验失败：${error.message}`, 'error');
+    if (state.previewReview === review) {
+      state.impact = null; state.signature = ''; state.impactRows.clear();
+      state.preview = preview; state.step = 'preview'; state.notice = error.message;
+    }
   } finally {
     if (state.previewReview === review) {
       state.previewReview = null;
@@ -621,23 +730,28 @@ async function buildResourcePreview(workspace, preview) {
 }
 
 async function commit(workspace) {
-  const { preview, projectId, importMode, updateExisting, fileName } = state;
+  const { preview, importMode } = state;
   if (state.step !== 'preview' || state.busy || !preview?.counts?.valid) return;
   if (activeCommit) return toast('上一批资料正在写入，完成后可提交本批。');
-  if (preview.targetType === 'project_boq' && importMode === 'replace' && !confirm('覆盖会删除当前项目现有清单，但不会删除已保存报价版本。确定覆盖？')) return;
+  if (preview.targetType === 'project_boq' && importMode === 'replace' && !confirm(`覆盖当前项目的 ${state.impact.domainResult.replaced} 行清单，写入后总价为 ${fmt(state.impact.domainResult.totalCost)}。确定覆盖？`)) return;
   const operation = { preview, workspace };
   activeCommit = operation;
   state.busy = true;
   try {
     await paint(workspace);
-    const report = await commitImport(preview, { projectId, mode: importMode, updateExisting, sourceName: fileName });
-    saveImportHistory(report);
+    const report = await commitImport(preview, { ...importOptions(), expectedSignature: state.signature });
     if (state.preview === preview) {
       state.report = report;
       state.step = 'result';
     }
-    toast(`导入完成：写入 ${report.counts.committed} 行`, 'success');
-  } catch (error) { toast(`导入失败：${error.message}`, 'error'); }
+    toast(report.phases.business === 'committed' ? `已写入 ${report.counts.committed} 行` : report.warnings[0], report.phases.business === 'committed' ? 'success' : 'error');
+  } catch (error) {
+    if (error.code === 'IMPORT_REVIEW_CHANGED' && state.preview === preview) {
+      showPlan(error.plan, error.message);
+      state.busy = false;
+      await paint(operation.workspace);
+    } else toast(error.message, 'error');
+  }
   finally {
     activeCommit = null;
     if (state.preview === preview) {
@@ -765,22 +879,6 @@ function metric(label, value, tone = 'slate') { const tones = { slate: 'text-sla
 function warningBox(items) { return `<div class="mt-3 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">${items.slice(0, 20).map(esc).join('；')}</div>`; }
 function safeId(value) { return String(value).replace(/[^a-z0-9_-]/gi, '_'); }
 function inlineArg(value) { return esc(JSON.stringify(String(value))); }
-function saveImportHistory(report) {
-  try {
-    const key = 'costdb_import_history_v1';
-    const existing = JSON.parse(localStorage.getItem(key) || '[]');
-    const history = Array.isArray(existing) ? existing : [];
-    history.unshift({
-      targetType: report.targetType, sourceName: report.sourceName, outcome: report.outcome,
-      attempted: report.counts?.attempted || 0, committed: report.counts?.committed || 0,
-      notWritten: report.counts?.notWritten || 0, importedAt: new Date().toISOString(),
-    });
-    localStorage.setItem(key, JSON.stringify(history.slice(0, 20)));
-  } catch {
-    // 本地摘要失败不影响已经完成的业务写入。
-  }
-}
-
 export function getImportBlockingReasons(fields = [], fieldState = {}, { targetType, projectId } = {}) {
   const reasons = [];
   if (fields.some(field => { const value = fieldState[field.key]; return value && value.sourceType !== 'none' && !value.confirmed; })) reasons.push('请确认你修改过或识别不确定的字段');

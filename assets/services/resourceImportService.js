@@ -3,6 +3,8 @@ import { resourceCodeIdentity, resourceCompositeIdentity, validateResourceCollec
 import { classifyResourcePriceReview, normalizeResourcePriceSemantics } from './importSemanticService.js?v=6.15&build=20261126b';
 import { ensureXlsx } from '../utils/vendorLoader.js?v=6.15&build=20261117b';
 
+import { importFieldChanges } from './importIdentity.js?v=6.15';
+
 const SOURCE_TYPE_MAP = new Map([
   ['official', 'official'], ['官方信息价', 'official'], ['信息价', 'official'],
   ['supplier_quote', 'supplier_quote'], ['供应商报价', 'supplier_quote'], ['询价', 'supplier_quote'],
@@ -32,9 +34,9 @@ export const resourceImportService = {
     throw new Error('未识别到材料或设备表头');
   },
 
-  async preview(rows, resourceType) {
+  async preview(rows, resourceType, repos = { resourceRepo }) {
     validateResourceType(resourceType);
-    const existing = await resourceRepo.all();
+    const existing = await repos.resourceRepo.all();
     const typedExisting = existing.filter(item => item.resourceType === resourceType);
     const existingByCode = new Map(existing.filter(item => text(item.code)).map(item => [resourceCodeIdentity(item), item]));
     const existingByComposite = new Map(typedExisting.map(item => [resourceCompositeIdentity(item), item]));
@@ -117,10 +119,10 @@ export const resourceImportService = {
     };
   },
 
-  async commit(preview, { updateExisting = true } = {}) {
+  async commit(preview, { updateExisting = true, repos = { resourceRepo, resourcePriceRepo } } = {}) {
     if (!preview || !Array.isArray(preview.rows)) throw new Error('导入预览无效');
     validateResourceType(preview.resourceType);
-    const [beforeResources, beforePrices] = await Promise.all([resourceRepo.all(), resourcePriceRepo.all()]);
+    const [beforeResources, beforePrices] = await Promise.all([repos.resourceRepo.all(), repos.resourcePriceRepo.all()]);
     const resources = structuredClone(beforeResources);
     const prices = structuredClone(beforePrices);
     const report = {
@@ -129,7 +131,7 @@ export const resourceImportService = {
       rows: [],
     };
     const resolved = new Map();
-    const priceKeys = new Set(prices.map(priceIdentity));
+    const priceKeys = new Map(prices.map(price => [priceIdentity(price), price.id]));
     const now = new Date().toISOString();
 
     for (const row of preview.rows) {
@@ -142,11 +144,13 @@ export const resourceImportService = {
       }
       let resourceId = row.existingId || resolved.get(row.identity) || resolved.get(row.duplicateIdentity) || '';
       let resourceStatus = 'skipped';
+      let changes = [];
       const existingIndex = resourceId ? resources.findIndex(item => item.id === resourceId) : -1;
       if (row.action === 'duplicate') {
         report.counts.resourcesSkipped += 1;
       } else if (existingIndex >= 0) {
         if (updateExisting) {
+          const previous = resources[existingIndex];
           resources[existingIndex] = {
             ...mergeImportedResource(resources[existingIndex], row.resource, row.raw),
             id: resourceId,
@@ -154,6 +158,7 @@ export const resourceImportService = {
             createdAt: resources[existingIndex].createdAt || now,
             updatedAt: now,
           };
+          changes = importFieldChanges(previous, resources[existingIndex]);
           report.counts.resourcesUpdated += 1;
           resourceStatus = 'updated';
         } else {
@@ -168,6 +173,7 @@ export const resourceImportService = {
       resolved.set(row.identity, resourceId);
 
       let priceStatus = 'none';
+      let priceId = '';
       const priceReview = classifyResourcePriceReview(row.price);
       if (row.price && resourceId && priceReview.length) {
         report.counts.pricesPending += 1;
@@ -176,27 +182,34 @@ export const resourceImportService = {
         const price = { ...row.price, resourceId };
         const key = priceIdentity(price);
         if (priceKeys.has(key)) {
+          priceId = priceKeys.get(key);
           report.counts.pricesSkipped += 1;
           priceStatus = 'skipped';
         } else {
-          prices.push({ ...price, id: createId(), createdAt: now });
-          priceKeys.add(key);
+          priceId = createId();
+          prices.push({ ...price, id: priceId, createdAt: now });
+          priceKeys.set(key, priceId);
           report.counts.pricesCreated += 1;
           priceStatus = 'created';
         }
       }
-      report.rows.push({ index: row.index, status: resourceStatus, resourceId, priceStatus, errors: priceReview });
+      report.rows.push({
+        index: row.index, status: resourceStatus, resourceId, targetId: resourceId, changes, priceId, priceStatus,
+        price: row.price && { unitPrice: row.price.unitPrice, currency: row.price.currency, sourceType: row.price.sourceType,
+          priceBasis: row.price.priceBasis, province: row.price.province, city: row.price.city, priceDate: row.price.priceDate, effectiveDate: row.price.effectiveDate },
+        errors: priceReview,
+      });
     }
 
     try {
       validateResourceCollection(resources);
-      await resourceRepo.replaceAll(resources);
-      await resourcePriceRepo.replaceAll(prices);
+      if (report.counts.resourcesCreated || report.counts.resourcesUpdated) await repos.resourceRepo.replaceAll(resources);
+      if (report.counts.pricesCreated) await repos.resourcePriceRepo.replaceAll(prices);
     } catch (cause) {
       let rollbackCause = null;
       try {
-        await resourceRepo.replaceAll(beforeResources);
-        await resourcePriceRepo.replaceAll(beforePrices);
+        await repos.resourceRepo.replaceAll(beforeResources);
+        await repos.resourcePriceRepo.replaceAll(beforePrices);
       } catch (error) {
         rollbackCause = error;
       }

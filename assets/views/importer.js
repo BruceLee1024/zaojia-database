@@ -1,11 +1,11 @@
 // 视图：Excel 导入工作台
 import { projectService } from '../services/projectService.js?v=6.15';
-import { boqService } from '../services/boqService.js?v=6.15';
-import { dataEngineService } from '../services/dataEngineService.js?v=6.15';
+import { commitImport, planImport } from '../services/importWorkflowService.js?v=6.15';
 import { quotaService } from '../services/quotaService.js?v=6.15';
 import { suggestImportMapping, suggestImportRepairs, suggestQuotaBatchCleanup } from '../services/aiAssistService.js?v=6.15';
 import { quotaRepo } from '../data/repository.js?v=6.15';
-import { parseExcel, exportImportTemplate } from '../data/excel.js?v=6.15&build=20261127r1';
+import { parseExcel, exportImportTemplate, SOURCE_LOCATION } from '../data/excel.js?v=6.15&build=20261127r1';
+import { listImportBatches, newImportBatchId } from '../data/importRepository.js?v=6.15';
 import { getStorageStatus } from '../data/storage.js?v=6.15';
 import { IMPORT_FIELD_DEFS, applyMappingTemplate, buildImportMapping, createHeaderFingerprint, matchMappingTemplate, resolveImportPricing } from '../services/importMappingService.js?v=6.15&build=20261127r1';
 import { createMappingTemplate, deleteMappingTemplate, duplicateMappingTemplate, getMappingTemplate, listMappingTemplates, markMappingTemplateUsed, saveMappingTemplate } from '../services/importMappingTemplateService.js?v=6.15';
@@ -40,7 +40,7 @@ const state = {
   projects: [],
   storageStatus: { mode: 'browser', directoryName: '' },
   projectId: '',
-  fileName: '',
+  fileName: '', batchId: '',
   fileSize: 0,
   rawRows: [],
   headers: [],
@@ -61,17 +61,18 @@ const state = {
   selectedRows: new Set(),
   importMode: 'append',
   hubSelectedType: 'project_boq',
-  hubImportResult: null,
+  hubImportResult: null, batches: [], historyPage: 1,
 };
 
 export async function render(workspace = document.getElementById('workspace')) {
   const params = window.__app?.state?.routeParams || {};
-  const [projects, storageStatus] = await Promise.all([
+  const [projects, storageStatus, batches] = await Promise.all([
     projectService.list(),
-    getStorageStatus(),
+    getStorageStatus(), listImportBatches(),
   ]);
   if (workspace.isInvalidated) return;
   state.projects = projects;
+  state.batches = batches; state.historyPage = 1;
   state.storageStatus = storageStatus;
   if (params.mode === 'boq') state.mode = 'boq';
   if (params.mode === 'hub') state.mode = 'hub';
@@ -109,6 +110,8 @@ function exposeImporterActions(workspace) {
       state.mode = 'hub';
       renderHub(workspace);
     },
+    historyPage: page => { state.historyPage = page; renderHub(workspace); },
+    openBatch: id => window.__app.go('ai-import', { batchId: id, returnTo: 'importer' }),
     createHubProject: () => window.__app.go('projects', { action: 'new', returnTo: 'importer' }),
     goBackup: () => {
       toast('JSON 备份导入仍在「数据与备份」中执行。');
@@ -404,11 +407,12 @@ function openHubImport(workspace, file) {
   return window.__app.go('ai-import', params);
 }
 
-function hubRecentRow(icon, fileName, type, count, status, badgeClass) {
+function hubRecentRow(icon, fileName, type, count, status, badgeClass, batchId) {
   return `<div class="flex items-center gap-3 px-5 py-3">
     <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded border border-slate-200 bg-slate-50 text-slate-600"><span class="material-symbols-outlined icon-inline">${icon}</span></span>
     <div class="min-w-0 flex-1"><div class="truncate text-sm font-medium text-slate-800">${esc(fileName)}</div><div class="mt-0.5 text-xs text-slate-500">${esc(type)} · ${esc(count)}</div></div>
     <span class="badge ${badgeClass}">${esc(status)}</span>
+    ${batchId ? `<button type="button" class="text-xs text-teal-700 underline" onclick="window.__importer.openBatch(${esc(JSON.stringify(batchId))})">查看批次</button>` : ''}
   </div>`;
 }
 
@@ -419,12 +423,17 @@ function hubRecentImports() {
   };
   let records = [];
   try { records = JSON.parse(localStorage.getItem('costdb_import_history_v1') || '[]'); } catch { records = []; }
-  if (!Array.isArray(records) || !records.length) return '<div class="px-5 py-8 text-center text-sm text-slate-400">暂无真实导入记录</div>';
-  return records.slice(0, 5).map(record => {
+  const batches = state.batches;
+  const legacy = state.storageStatus.profile === 'personal' && Array.isArray(records) && records.length ? `<details class="px-5 py-3 text-xs text-slate-600"><summary>旧记录 · 仅有摘要（资料库归属未知，${records.length} 条）</summary>${records.map(record => `<p class="mt-2">${esc(record.sourceName || '未命名文件')} · 写入 ${Number(record.committed) || 0} 行</p>`).join('')}</details>` : '';
+  if (!batches.length) return legacy || '<div class="px-5 py-8 text-center text-sm text-slate-400">暂无真实导入记录</div>';
+  const pages = Math.ceil(batches.length / 5), page = Math.min(state.historyPage, pages);
+  return batches.slice((page - 1) * 5, page * 5).map(record => {
     const [icon, label] = meta[record.targetType] || ['upload_file', '数据'];
-    const warning = record.outcome === 'success_with_warnings' || Number(record.notWritten || 0) > 0;
-    return hubRecentRow(icon, record.sourceName || '未命名文件', label, `${Number(record.committed || 0).toLocaleString('zh-CN')} 条写入`, warning ? '有警告' : '已完成', warning ? 'badge-yellow' : 'badge-green');
-  }).join('');
+    const warning = record.outcome !== 'success' || Object.values(record.phases || {}).some(value => ['failed','pending'].includes(value));
+    const status = { partial_recovery: '待核对', rolled_back: '已回滚', awaiting_write: '待恢复' }[record.outcome] || (warning ? '待复核' : '已完成');
+    const count = record.phases?.business === 'awaiting_write' ? '等待写入' : record.counts.committed == null ? '写入待核对' : `${record.counts.committed} 条写入`;
+    return hubRecentRow(icon, record.sourceName || '未命名文件', label, `${count} · ${new Date(record.importedAt).toLocaleString('zh-CN')}`, status, warning ? 'badge-yellow' : 'badge-green', record.id);
+  }).join('') + (pages > 1 ? `<div class="flex justify-end gap-3 px-5 py-2 text-xs"><button ${page === 1 ? 'disabled' : ''} onclick="window.__importer.historyPage(${page - 1})">上一页</button>${page} / ${pages}<button ${page === pages ? 'disabled' : ''} onclick="window.__importer.historyPage(${page + 1})">下一页</button></div>` : '') + legacy;
 }
 
 function paint(workspace = document.getElementById('workspace')) {
@@ -967,11 +976,12 @@ function pickFile(workspace = document.getElementById('workspace')) {
 async function handleFile(file, workspace = document.getElementById('workspace')) {
   if (!file) return;
   try {
-    const rows = await parseExcel(file);
+    const rows = await parseExcel(file, { includeLocation: true });
     if (!rows.length) {
       toast('文件为空或第一个工作表没有可读取的数据', 'error');
       return;
     }
+    state.batchId = newImportBatchId();
     state.fileName = file.name;
     state.fileSize = file.size || 0;
     state.rawRows = rows;
@@ -1068,6 +1078,7 @@ function importResultBox(label, value) {
 }
 
 function loadSample() {
+  state.batchId = newImportBatchId();
   state.fileName = '';
   state.fileSize = 0;
   state.rawRows = SAMPLE_ROWS;
@@ -1103,7 +1114,8 @@ function getMappedRows() {
     const split = splitNameFeature(rawName, rawFeature);
     const qty = parseNumber(mappedValue(row, 'qty'));
     const sourceUnitPrice = parseNumber(mappedValue(row, 'unitPrice'));
-    const sourceAmount = parseNumber(mappedValue(row, 'amount'));
+    const rawAmount = mappedValue(row, 'amount');
+    const sourceAmount = String(rawAmount ?? '').trim() ? Number(String(rawAmount).replace(/[,，]/g, '')) : null;
     const pricing = resolveImportPricing({ qty, unitPrice: sourceUnitPrice, amount: sourceAmount, amountRule: state.amountRule });
     return {
       index,
@@ -1208,45 +1220,38 @@ async function confirmImport() {
     toast('当前金额规则需要先映射合价列', 'error');
     return;
   }
-  const rows = getMappedRows()
-    .filter(row => row.name && row.unit && row.qty > 0)
-    .map(row => ({
-      projectId: state.projectId,
-      code: '',
-      name: row.name,
-      feature: row.feature,
-      unit: row.unit,
-      qty: row.qty,
-      factor: 1,
-      unitPrice: row.unitPrice,
-      amount: row.amount,
-      priceMissing: hasMissingPrice(row.unitPrice),
-      structureGroup: row.costCategory || categoryGuess(row.name),
-    }));
-  if (!rows.length) {
-    toast('没有可保存的清单行', 'error');
-    return;
-  }
-  if (!state.fileName && !confirm('当前显示的是示例预览数据。确认后会保存到所选项目清单，仅建议用于体验流程。确定保存？')) return;
-  if (state.importMode === 'replace' && !confirm('覆盖会删除当前项目现有清单，但不会删除已保存的报价版本。确定覆盖？')) return;
+  const rows = getMappedRows().map(row => {
+    const origin = row.source[SOURCE_LOCATION] || { sheetName: state.fileName ? '原表行号待核对' : '示例预览', sourceRowNumbers: [] };
+    const issues = [];
+    if (!row.name) issues.push({ severity: 'error', message: '缺少清单名称' });
+    if (!row.unit) issues.push({ severity: 'error', message: '缺少计量单位' });
+    if (!(row.qty > 0)) issues.push({ severity: 'error', message: '工程量必须大于 0' });
+    return { id: `detail-${row.index}`, ...origin, importable: !issues.length, issues, data: {
+      code: '', name: row.name, feature: row.feature, unit: row.unit, qty: row.qty, factor: 1, unitPrice: row.unitPrice,
+      amount: row.amount, sourceAmount: row.sourceAmount, sourceSheetName: origin.sheetName,
+      priceMissing: hasMissingPrice(row.unitPrice), structureGroup: row.costCategory || categoryGuess(row.name),
+    } };
+  });
+  const valid = rows.filter(row => row.importable).length;
+  if (!valid) return toast('没有可保存的清单行', 'error');
+  if (!state.fileName && !confirm('当前显示的是示例预览数据。确认后会保存到所选项目清单。确定保存？')) return;
+  const preview = { rows, targetType: 'project_boq', amountRule: state.amountRule, counts: { total: rows.length, valid, skipped: 0 } };
+  state.batchId ||= newImportBatchId();
+  const options = { projectId: state.projectId, sourceName: state.fileName || '示例预览数据', mode: state.importMode, batchId: state.batchId };
   try {
-    const result = await boqService.importLines(state.projectId, rows, { mode: state.importMode });
-    const engine = await dataEngineService.ingestBOQ(state.projectId, {
-      sourceType: 'excel_import_workbench',
-      sourceId: state.fileName || '示例预览数据',
-    });
-    toast(`已保存 ${result.success} 条，新增 ${engine.candidates.length} 条待检查记录`, 'success');
-    window.__app.state.currentProjectId = state.projectId;
-    window.__app.go('importer', {
-      mode: 'hub',
-      importResult: {
-        projectId: state.projectId,
-        success: result.success,
-        missingPrice: result.missingPrice,
-        total: rows.length,
-        sourceName: state.fileName || '项目工程量清单',
-      },
-    });
+    const plan = await planImport(preview, options);
+    const d = plan.report.domainResult;
+    if (state.importMode === 'replace' && !confirm(`覆盖 ${d.replaced} 行，项目总价 ${fmtMoney(d.previousTotal, d.currency)} → ${fmtMoney(d.totalCost, d.currency)}。确定覆盖？`)) return;
+    const batch = await commitImport(preview, { ...options, expectedSignature: plan.signature });
+    if (batch.phases.business !== 'committed' || ['failed', 'pending'].includes(batch.phases.index) || ['failed', 'pending'].includes(batch.phases.folder)) {
+      return window.__app.go('ai-import', { batchId: batch.id });
+    }
+    toast(`已保存 ${batch.counts.committed} 条清单`, 'success');
+    window.__app.state.currentProjectId = options.projectId;
+    window.__app.go('importer', { mode: 'hub', importResult: {
+      projectId: options.projectId, success: batch.counts.committed, missingPrice: batch.counts.pending,
+      total: batch.counts.total, sourceName: batch.sourceName,
+    } });
   } catch (err) {
     console.error(err);
     toast(`保存失败：${err.message}`, 'error');
@@ -1258,7 +1263,7 @@ function saveDraft() {
     projectId: state.projectId,
     fileName: state.fileName,
     fileSize: state.fileSize,
-    rawRows: state.rawRows,
+    rawRows: state.rawRows, rowOrigins: state.rawRows.map(row => row[SOURCE_LOCATION] || null), batchId: state.batchId,
     headers: state.headers,
     mapping: state.mapping,
     mappingMeta: state.mappingMeta,
@@ -1283,6 +1288,8 @@ function restoreDraft() {
   state.fileName = draft.fileName || '';
   state.fileSize = draft.fileSize || 0;
   state.rawRows = draft.rawRows;
+  state.batchId = draft.batchId || newImportBatchId();
+  state.rawRows.forEach((row, i) => { if (draft.rowOrigins?.[i]) row[SOURCE_LOCATION] = draft.rowOrigins[i]; });
   state.headers = draft.headers?.length ? draft.headers : Object.keys(draft.rawRows[0] || {});
   state.mapping = draft.mapping || {};
   state.mappingMeta = draft.mappingMeta || {};

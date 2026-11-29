@@ -1,18 +1,18 @@
 // 报价版本服务：当前清单的不可变快照、恢复与对比
-import { boqRepo, projectBoqQuotaRelationRepo, projectRepo, versionRepo } from '../data/repository.js?v=6.15';
+import { dataCandidateRepo, boqRepo, projectBoqQuotaRelationRepo, projectRepo, versionRepo } from '../data/repository.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
 import { normalizeCurrency } from '../utils/currency.js?v=6.15';
-import { calculateAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { storedLineAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
 import { dataEngineService } from './dataEngineService.js?v=6.15';
 import { groupForLine } from './boqService.js?v=6.15';
-import { assertProjectEditableById } from './projectLockService.js?v=6.15';
+import { assertProjectEditable, assertProjectEditableById } from './projectLockService.js?v=6.15';
 
 const LINE_FIELDS = [
   'quotaItemId', 'code', 'name', 'feature', 'unit', 'qty', 'factor', 'unitPrice', 'amount', 'priceMissing', 'structureGroup',
   'laborAmount', 'machineAmount', 'provisionalAmount',
   'lineType', 'sourceTableKind', 'chargeType', 'sourceAmountProvided',
   'sourceSheetName', 'sourceDocumentTitle', 'sourceUnitName', 'sourceSectionCode', 'sourceSectionName', 'sourceSectionPath',
-  'sourceSectionRowNumber', 'sourceRowNumber',
+  'sourceSectionRowNumber', 'sourceRowNumber', 'sourceRowNumbers', 'restoredFromVersionId', 'sourceAmount', 'amountRule', 'batchId', 'sourceName', 'regionId',
   'resourceItemId', 'resourcePriceId', 'resourceSnapshot', 'resourcePriceSnapshot', 'resourceReferenceStatus', 'resourceReferenceNote',
   'linkedResourceItemId', 'linkedResourceSnapshot', 'linkedEquipmentLineId', 'linkedResourceReferenceStatus', 'linkedResourceReferenceNote',
   'installationResourceItemId', 'manualInstallationResourceId',
@@ -20,18 +20,26 @@ const LINE_FIELDS = [
 ];
 
 export const versionService = {
-  async createFromCurrent(projectId, { name, note = '' } = {}) {
+  async createFromCurrent(projectId, { name, note = '', correctsVersionId = '' } = {}) {
     const [project, lines, quotaRelations] = await Promise.all([
       projectRepo.findById(projectId),
       boqRepo.byProject(projectId),
       projectBoqQuotaRelationRepo.byProject(projectId),
     ]);
     if (!project) throw new Error('项目不存在');
+    let original;
+    if (correctsVersionId) {
+      assertProjectEditable(project);
+      original = await versionRepo.findById(correctsVersionId);
+      if (!original || original.projectId !== projectId) throw new Error('待校正的原版本不属于当前项目');
+      if (!String(note).trim()) throw new Error('请记录校正所依据的表格或行号');
+    }
 
     const snapshotLines = lines.map(line => snapshotLine(line, quotaRelations.filter(relation => relation.projectBoqLineId === line.id)));
-    const totalCost = snapshotLines.reduce((sum, line) => sum + (line.amount || 0), 0);
+    const totalCost = snapshotLines.reduce((sum, line) => sum + storedLineAmount(line), 0);
     const version = {
       id: uid(),
+      ...(original && { correctsVersionId: original.id, originalVersionName: original.name }),
       projectId,
       name: (name || '').trim() || defaultVersionName(),
       note: (note || '').trim(),
@@ -70,7 +78,7 @@ export const versionService = {
         name: `恢复前备份 ${defaultVersionName().replace('报价版本 ', '')}`,
         note: `恢复「${version.name}」前自动生成，避免误覆盖工作稿。`,
         createdAt: new Date().toISOString(),
-        totalCost: currentLines.reduce((sum, line) => sum + calculateAmount(line.qty, line.unitPrice, line.factor), 0),
+        totalCost: currentLines.reduce((sum, line) => sum + storedLineAmount(line), 0),
         currency: normalizeCurrency(version.currency),
         lineCount: currentLines.length,
         missingPriceCount: currentLines.filter(line => hasMissingPrice(line.unitPrice)).length,
@@ -87,7 +95,7 @@ export const versionService = {
         ...cloneValue(relation), id: uid(), projectId: version.projectId, projectBoqLineId: id,
         sortOrder: Number.isFinite(Number(relation.sortOrder)) ? Number(relation.sortOrder) : index,
       }));
-      const line = { ...snapshotLine(source), id, projectId: version.projectId, amount: calculateAmount(source.qty, source.unitPrice, source.factor), priceMissing: hasMissingPrice(source.unitPrice) };
+      const line = { ...snapshotLine(source), id, restoredFromVersionId: version.id, projectId: version.projectId, priceMissing: hasMissingPrice(source.unitPrice) };
       delete line.quotaRelations;
       return line;
     });
@@ -99,7 +107,11 @@ export const versionService = {
       ...allQuotaRelations.filter(relation => relation.projectId !== version.projectId),
       ...restoredQuotaRelations,
     ]);
-    const total = restored.reduce((sum, line) => sum + (line.amount || 0), 0);
+    const removedIds = new Set(currentLines.map(line => line.id));
+    const candidates = await dataCandidateRepo.all();
+    const remainingCandidates = candidates.filter(record => !removedIds.has(record.lineId));
+    if (remainingCandidates.length !== candidates.length) await dataCandidateRepo.replaceAll(remainingCandidates);
+    const total = restored.reduce((sum, line) => sum + storedLineAmount(line), 0);
     await projectRepo.update(version.projectId, { totalCost: total });
     return { version, backup, restoredCount: restored.length, totalCost: total };
   },
@@ -156,10 +168,10 @@ export function exportVersionDiffText(diff) {
     ...diff.categorySummary.map(row => `${row.label}：${formatMoney(row.leftAmount)} -> ${formatMoney(row.rightAmount)}，变化 ${row.delta >= 0 ? '+' : ''}${formatMoney(row.delta)}`),
     '',
     `新增项 ${diff.added.length} 条`,
-    ...diff.added.map(line => `+ ${line.name || '未命名'} ${line.qty || 0}${line.unit || ''} ${formatMoney(line.amount || 0)}`),
+    ...diff.added.map(line => `+ ${line.name || '未命名'} ${line.qty || 0}${line.unit || ''} ${formatMoney(storedLineAmount(line))}`),
     '',
     `删除项 ${diff.removed.length} 条`,
-    ...diff.removed.map(line => `- ${line.name || '未命名'} ${line.qty || 0}${line.unit || ''} ${formatMoney(line.amount || 0)}`),
+    ...diff.removed.map(line => `- ${line.name || '未命名'} ${line.qty || 0}${line.unit || ''} ${formatMoney(storedLineAmount(line))}`),
     '',
     `修改项 ${diff.modified.length} 条`,
     ...diff.modified.map(item => `* ${item.right.name || '未命名'}：${item.changes.map(c => `${c.label} ${c.before} -> ${c.after}`).join('；')}`),
@@ -185,7 +197,8 @@ function snapshotLine(line, quotaRelations = line.quotaRelations || []) {
   copy.qty = Number(copy.qty) || 0;
   copy.factor = Number(copy.factor) || 1;
   copy.unitPrice = Number(copy.unitPrice) || 0;
-  copy.amount = calculateAmount(copy.qty, copy.unitPrice, copy.factor);
+  copy.amount = storedLineAmount(line);
+  copy.sourceAmount = line.sourceAmount ?? null;
   copy.priceMissing = hasMissingPrice(copy.unitPrice);
   copy.structureGroup = copy.structureGroup || groupForLine(copy);
   copy.quotaRelations = cloneValue(quotaRelations);
@@ -218,9 +231,9 @@ function diffLine(left, right) {
     ['factor', '系数'],
     ['amount', '合价'],
   ];
-  return checks
-    .filter(([field]) => Number(left[field] || 0) !== Number(right[field] || 0))
-    .map(([field, label]) => ({ field, label, before: left[field] || 0, after: right[field] || 0 }));
+  const value = (line, field) => field === 'amount' ? storedLineAmount(line) : Number(line[field] || 0);
+  return checks.map(([field, label]) => ({ field, label, before: value(left, field), after: value(right, field) }))
+    .filter(change => change.before !== change.after);
 }
 
 function categoryDiff(leftLines, rightLines) {
@@ -239,7 +252,7 @@ function categoryDiff(leftLines, rightLines) {
 function categoryTotals(lines) {
   return lines.reduce((acc, line) => {
     const group = groupForLine(line);
-    acc[group] = (acc[group] || 0) + Number(line.amount || calculateAmount(line.qty, line.unitPrice, line.factor));
+    acc[group] = (acc[group] || 0) + storedLineAmount(line);
     return acc;
   }, {});
 }

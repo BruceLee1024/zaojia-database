@@ -2,8 +2,10 @@ import { boqLibraryQuotaRelationRepo, boqLibraryRepo, quotaRepo } from '../data/
 import { uid } from '../utils/dom.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { quotaPriceStatus } from '../utils/costing.js?v=6.15';
-import { findDuplicateLibraryItem, normalizeLibraryItem } from './boqLibraryService.js?v=6.15&build=20261127r1';
+import { normalizeLibraryItem } from './boqLibraryService.js?v=6.15&build=20261127r1';
 import { normalizeQuotaRelation, parseQuotaUnit, quotaSnapshot } from './boqQuotaRelationService.js?v=6.15';
+
+import { quotaIdentity, libraryIdentity, resolveImportMatch, importFieldChanges } from './importIdentity.js?v=6.15';
 
 export function normalizeBundleLayer(value = '') {
   const text = String(value || '').replace(/[\s　]/g, '').toLowerCase();
@@ -36,18 +38,19 @@ export function groupBundleRows(rows = []) {
   return { groups, orphans };
 }
 
-export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表格导入', updateQuotaPrices = false } = {}) {
+export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表格导入', updateQuotaPrices = false, choices = {}, repos = { boqLibraryRepo, quotaRepo, boqLibraryQuotaRelationRepo } } = {}) {
   const grouped = groupBundleRows(rows);
   if (grouped.orphans.length) throw new Error(`${grouped.orphans.length} 条定额上方没有可关联的清单`);
   if (!grouped.groups.length) throw new Error('没有识别到“层级=清单”的数据行');
 
   const [originalLibraries, originalQuotas, originalRelations] = await Promise.all([
-    boqLibraryRepo.all(), quotaRepo.all(), boqLibraryQuotaRelationRepo.all(),
+    repos.boqLibraryRepo.all(), repos.quotaRepo.all(), repos.boqLibraryQuotaRelationRepo.all(),
   ]);
-  const libraries = structuredCloneSafe(originalLibraries);
-  const quotas = structuredCloneSafe(originalQuotas);
-  let relations = structuredCloneSafe(originalRelations);
-  const result = { total: rows.filter(row => row.importable !== false).length, success: 0, added: 0, updated: 0, skipped: 0, failed: 0, relationsAdded: 0, quotaAdded: 0, quotaUpdated: 0, warnings: [] };
+  const libraries = structuredClone(originalLibraries);
+  const quotas = structuredClone(originalQuotas);
+  let relations = structuredClone(originalRelations);
+  const rowIndex = new Map(rows.filter(row => row.importable !== false).map((row, index) => [row, index]));
+  const result = { rows: [], total: rows.filter(row => row.importable !== false).length, success: 0, added: 0, updated: 0, skipped: 0, failed: 0, relationsAdded: 0, quotaAdded: 0, quotaUpdated: 0, warnings: [] };
 
   try {
     grouped.groups.forEach(group => {
@@ -56,9 +59,27 @@ export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表�
         code: raw.code, name: raw.name, feature: raw.feature, unit: raw.unit, defaultQty: raw.qty,
         source: sourceName, sourceUnitPrice: raw.unitPrice, sourceAmount: raw.amount,
       });
-      let library = findDuplicateLibraryItem(libraries, candidate);
+      const parent = resolveImportMatch(libraries.filter(item => libraryIdentity(item) === libraryIdentity(candidate)), choices[raw.id]);
+      const children = group.children.map(child => resolveImportMatch(bundleQuotaMatches(quotas, child), choices[child.id]));
+      const matches = [parent, ...children];
+      if (matches.some(match => match.status)) {
+        [raw, ...group.children].forEach((row, index) => {
+          const match = matches[index];
+          const status = match.status || 'skipped';
+          result[status === 'conflict' ? 'failed' : 'skipped']++;
+          result.rows.push({ index: rowIndex.get(row), status, alternatives: match.alternatives, targetId: match.existing?.id,
+            issues: [{ severity: status === 'conflict' ? 'error' : 'warning', message: match.message || '同组记录未确认，保留原套用关系' }] });
+        });
+        return;
+      }
+      let library = parent.existing;
+      const existing = Boolean(library);
+      let changes = [];
       if (library) {
-        Object.assign(library, { ...candidate, id: library.id, createdAt: library.createdAt });
+        const { id, createdAt, status, referenceCount, lastReferencedAt, lastReferencedProjectName, quotaItemIds } = library;
+        const revised = { ...candidate, id, createdAt, status, referenceCount, lastReferencedAt, lastReferencedProjectName, quotaItemIds };
+        changes = importFieldChanges(library, revised);
+        Object.assign(library, revised);
         result.updated++;
       } else {
         library = { ...candidate, id: uid() };
@@ -66,10 +87,15 @@ export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表�
         result.added++;
       }
 
+      const replacedRelations = relations.filter(item => item.boqLibraryItemId === library.id);
+      result.rows.push({ index: rowIndex.get(raw), status: existing ? 'updated' : 'created', targetType: 'boq_library', targetId: library.id,
+        changes, alternatives: parent.alternatives, oldRelations: replacedRelations.map(item => ({ id: item.id, name: item.quotaSnapshot?.name || item.quotaItemId, quantity: item.quantityValue })),
+        children: group.children.map(child => child.sourceRowNumber) });
       const nextRelations = group.children.map((child, index) => {
         const parsedUnit = parseQuotaUnit(child.unit);
-        let quota = quotas.find(item => child.code && String(item.code || '').trim() === String(child.code).trim());
-        if (!quota) quota = quotas.find(item => !child.code && item.name === child.name && item.unit === child.unit);
+        let quota = children[index].existing || bundleQuotaMatches(quotas, child)[0];
+        const quotaAction = !quota ? 'created' : updateQuotaPrices ? 'updated' : 'reused';
+        const oldPrice = quota?.priceTotal ?? null;
         const breakdown = { 人工: Number(child.labor || 0), 材料: Number(child.material || 0), 设备: 0, 机械: Number(child.machine || 0), 管理费: Number(child.management || 0), 利润: Number(child.profit || 0), 风险: 0 };
         if (!quota) {
           quota = {
@@ -88,28 +114,39 @@ export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表�
         const parentQty = Number(raw.qty || 0);
         const childQty = Number(child.qty || 0);
         const quantityValue = parentQty > 0 && childQty !== 0 ? childQty / parentQty : (parsedUnit.unitBase ? 1 / parsedUnit.unitBase : 1);
-        return normalizeQuotaRelation({
+        const relation = normalizeQuotaRelation({
           quotaItemId: quota.id, quantityBasis: 'per_unit', quantityValue, adjustmentFactor: 1,
           quotaSnapshot: quotaSnapshot(quota, { priceTotal: child.unitPrice, breakdown }),
           sourceQty: child.qty, sourceUnitPrice: child.unitPrice, sourceAmount: child.amount,
           source: { sourceName, sheetName: child.sheetName || '', rowNumber: child.sourceRowNumber || 0, parentRowNumber: raw.sourceRowNumber || 0, relationMethod: 'explicit_level', confidence: 'high' },
         }, { ownerId: library.id, order: index });
+        result.rows.push({ index: rowIndex.get(child), status: 'created', alternatives: children[index].alternatives, quotaAction, oldPrice, newPrice: quota.priceTotal,
+          targetType: 'quota', targetId: quota.id, relationId: relation.id, parentRowNumber: raw.sourceRowNumber });
+        return relation;
       });
       relations = [...relations.filter(item => item.boqLibraryItemId !== library.id), ...nextRelations];
       library.quotaItemIds = [...new Set(nextRelations.map(item => item.quotaItemId))];
       result.relationsAdded += nextRelations.length;
       result.success += 1 + group.children.length;
     });
-    await quotaRepo.replaceAll(quotas);
-    await boqLibraryRepo.replaceAll(libraries);
-    await boqLibraryQuotaRelationRepo.replaceAll(relations);
+    if (result.quotaAdded || result.quotaUpdated) await repos.quotaRepo.replaceAll(quotas);
+    if (result.success) {
+      await repos.boqLibraryRepo.replaceAll(libraries);
+      await repos.boqLibraryQuotaRelationRepo.replaceAll(relations);
+    }
     return result;
   } catch (error) {
-    await Promise.allSettled([
-      quotaRepo.replaceAll(originalQuotas), boqLibraryRepo.replaceAll(originalLibraries), boqLibraryQuotaRelationRepo.replaceAll(originalRelations),
+    const rollback = await Promise.allSettled([
+      repos.quotaRepo.replaceAll(originalQuotas), repos.boqLibraryRepo.replaceAll(originalLibraries), repos.boqLibraryQuotaRelationRepo.replaceAll(originalRelations),
     ]);
+    if (rollback.some(item => item.status === 'rejected')) throw Object.assign(new Error('组合表写入失败，原数据未能完全恢复', { cause: error }), { code: 'BUNDLE_IMPORT_PARTIAL_RECOVERY' });
     throw error;
   }
 }
 
-function structuredCloneSafe(value) { return JSON.parse(JSON.stringify(value)); }
+function bundleQuotaMatches(quotas, child) {
+  const code = String(child.code || '').trim().toLowerCase();
+  if (code) return quotas.filter(item => String(item.code || '').trim().toLowerCase() === code);
+  const identity = quotaIdentity(child);
+  return quotas.filter(item => quotaIdentity(item) === identity);
+}

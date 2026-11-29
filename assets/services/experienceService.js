@@ -9,7 +9,7 @@ import {
 } from '../data/repository.js?v=6.15';
 import { getAIConfig } from './aiService.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
-import { calculateAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { storedLineAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 
 const DEFAULT_QUESTIONS = [
@@ -312,7 +312,7 @@ async function confirmSessionCard(sessionId, patch, answers) {
 }
 
 function buildContext(project, lines = [], version = null, reports = []) {
-  const totalCost = version ? Number(version.totalCost || 0) : lines.reduce((s, line) => s + Number(line.amount || calculateAmount(line.qty, line.unitPrice, line.factor)), 0);
+  const totalCost = version ? Number(version.totalCost || 0) : lines.reduce((s, line) => s + storedLineAmount(line), 0);
   const missing = lines.filter(line => hasMissingPrice(line.unitPrice));
   const zeroQty = lines.filter(line => !(Number(line.qty) > 0));
   const factorRisk = lines.filter(line => Number(line.factor || 1) > 1.2 || Number(line.factor || 1) < 0.8);
@@ -320,7 +320,7 @@ function buildContext(project, lines = [], version = null, reports = []) {
   const categoryTotals = {};
   lines.forEach(line => {
     const cat = line.structureGroup || line.majorCategory || line.category || categoryGuess(line.name || '');
-    categoryTotals[cat] = (categoryTotals[cat] || 0) + Number(line.amount || calculateAmount(line.qty, line.unitPrice, line.factor));
+    categoryTotals[cat] = (categoryTotals[cat] || 0) + storedLineAmount(line);
   });
   const latestReport = reports
     .filter(r => r.projectId === project.id)

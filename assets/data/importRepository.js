@@ -1,0 +1,55 @@
+// Isolated working copies let the same domain operations produce a preview and an atomic commit.
+import { uid } from '../utils/dom.js?v=6.15';
+import { STORES } from './repository.js?v=6.15';
+import { getDataProfile, storageGet, commitImportStores } from './storage.js?v=6.15';
+import { createSerializedKeyCoordinator } from '../utils/requestCoordinator.js?v=6.15';
+
+const collections = {
+  boqRepo: STORES.project_boq, projectRepo: STORES.projects, quotaRepo: STORES.quota_items,
+  projectBoqQuotaRelationRepo: STORES.project_boq_quota_relations, dataCandidateRepo: STORES.data_candidates,
+  boqLibraryRepo: STORES.boq_library_items, boqLibraryQuotaRelationRepo: STORES.boq_library_quota_relations,
+  resourceRepo: STORES.resource_items, resourcePriceRepo: STORES.resource_prices,
+  dataFactRepo: STORES.data_facts, dataQualityReportRepo: STORES.data_quality_reports, dataJobRepo: STORES.data_jobs,
+};
+const queue = createSerializedKeyCoordinator();
+
+export function newImportBatchId() {
+  return `batch-${globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + uid()}`;
+}
+
+export function withImportLock(profile, operation) {
+  const key = `costdb-import:${profile}`;
+  return globalThis.navigator?.locks?.request ? navigator.locks.request(key, operation) : queue.run(key, operation);
+}
+
+export function importWorkspace(profile) {
+  const before = {}, changes = {}, reads = new Map(), repos = {};
+  for (const [name, store] of Object.entries(collections)) {
+    const repo = {
+      async all() {
+        if (Object.hasOwn(changes, store)) return changes[store];
+        if (!reads.has(store)) reads.set(store, storageGet(store, profile).then(rows => {
+          before[store] = rows || [];
+          return structuredClone(before[store]);
+        }));
+        return reads.get(store);
+      },
+      async replaceAll(rows) { await repo.all(); changes[store] = rows; },
+      async byProject(id) { return (await repo.all()).filter(row => row.projectId === id); },
+      async findById(id) { return (await repo.all()).find(row => row.id === id); },
+      async update(id, patch) { await repo.replaceAll((await repo.all()).map(row => row.id === id ? { ...row, ...patch } : row)); },
+      async upsert(item) { await repo.replaceAll([...(await repo.all()).filter(row => row.id !== item.id), item]); },
+    };
+    repos[name] = repo;
+  }
+  return { repos, changes, before };
+}
+
+export async function listImportBatches(profile = getDataProfile()) {
+  return (await storageGet(STORES.import_batches, profile)) || [];
+}
+
+export function saveBatch(batch, previous, workspace = { changes: {}, before: {} }) {
+  const receipts = [batch, ...previous.filter(item => item.id !== batch.id)];
+  return commitImportStores({ ...workspace.changes, import_batches: receipts }, { ...workspace.before, import_batches: previous }, batch.profile);
+}

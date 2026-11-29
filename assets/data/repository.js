@@ -3,6 +3,7 @@
 import { storageGet, storageSet } from './storage.js?v=6.15';
 
 export const STORES = {
+  import_batches: 'import_batches',
   quota_items: 'quota_items',
   boq_library_items: 'boq_library_items',
   boq_library_quota_relations: 'boq_library_quota_relations',

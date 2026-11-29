@@ -7,6 +7,8 @@ import { groupForLine, recomputeProjectCost } from './boqService.js?v=6.15';
 import { boqQuotaRelationService, calculateQuotaRelations, normalizeQuotaRelation, quotaSnapshot } from './boqQuotaRelationService.js?v=6.15';
 import { normalizeCurrency } from '../utils/currency.js?v=6.15';
 
+import { indexIdentities, libraryIdentity, resolveImportMatch, importFieldChanges } from './importIdentity.js?v=6.15';
+
 const now = () => new Date().toISOString();
 const clean = value => String(value ?? '').trim();
 
@@ -120,9 +122,10 @@ export const boqLibraryService = {
     const rows = await parseExcel(file);
     return this.importRows(rows.map(rowToBoqLibraryItem));
   },
-  async importRows(rows = [], { updateExisting = true } = {}) {
-    const [originalItems, quotas, originalRelations] = await Promise.all([boqLibraryRepo.all(), quotaRepo.all(), boqLibraryQuotaRelationRepo.all()]);
+  async importRows(rows = [], { updateExisting = true, choices = {}, repos = { boqLibraryRepo, quotaRepo, boqLibraryQuotaRelationRepo } } = {}) {
+    const [originalItems, quotas, originalRelations] = await Promise.all([repos.boqLibraryRepo.all(), repos.quotaRepo.all(), repos.boqLibraryQuotaRelationRepo.all()]);
     const items = originalItems.map(item => ({ ...item }));
+    const byIdentity = indexIdentities(items, libraryIdentity);
     const updatedRelations = new Map();
     const result = { total: rows.length, success: 0, added: 0, updated: 0, skipped: 0, failed: 0, warnings: [], rows: [] };
     rows.forEach((raw, index) => {
@@ -138,25 +141,43 @@ export const boqLibraryService = {
       }
       const quotaRefs = raw.quotaRefs || raw.quotaItemIds || [];
       const refs = (Array.isArray(quotaRefs) ? quotaRefs : clean(quotaRefs).split(/[，,;；\s]+/)).map(clean).filter(Boolean);
-      const matched = refs.map(ref => quotas.find(q => q.id === ref || q.code === ref) || quotas.find(q => q.name === ref));
+      const matched = refs.map(ref => {
+        const byId = quotas.find(quota => quota.id === ref);
+        if (byId) return byId;
+        const codes = quotas.filter(quota => quota.code === ref);
+        const matches = codes.length ? codes : quotas.filter(quota => quota.name === ref);
+        return matches.length === 1 ? matches[0] : null;
+      });
       const unmatched = refs.filter((ref, refIndex) => !matched[refIndex]);
       if (unmatched.length) {
-        const message = `关联定额未匹配 ${unmatched.join('、')}，本次未更新定额关系`;
+        const message = `关联定额未匹配到唯一记录：${unmatched.join('、')}，本次未更新定额关系`;
         result.warnings.push(`${location} ${message}`);
         issues.push({ severity: 'warning', code: 'unmatched_quota_refs', message });
       }
-      const existing = findDuplicateLibraryItem(items, item);
+      const identity = libraryIdentity(item);
+      const match = resolveImportMatch(byIdentity.get(identity), choices[raw.rowId]);
+      if (match.status) {
+        result[match.status === 'conflict' ? 'failed' : 'skipped']++;
+        result.rows.push({ index, ...match, issues: [{ severity: match.status === 'conflict' ? 'error' : 'warning', message: match.message }] });
+        return;
+      }
+      const existing = match.existing;
+      delete item.rowId;
       if (existing && !updateExisting) {
         const message = `与已有清单“${existing.code || existing.name}”身份相同，已跳过更新`;
         result.skipped++;
         result.warnings.push(`${location} ${message}`);
-        result.rows.push({ index, status: 'skipped', issues: [...issues, { severity: 'warning', message }] });
+        result.rows.push({ index, status: 'skipped', targetId: existing.id, alternatives: match.alternatives, issues: [...issues, { severity: 'warning', message }] });
         return;
       }
       const replaceRelations = refs.length > 0 && !unmatched.length;
       item.quotaItemIds = replaceRelations ? [...new Set(matched.map(quota => quota.id))] : existing?.quotaItemIds || [];
+      if (existing) {
+        for (const key of ['referenceCount', 'lastReferencedAt', 'lastReferencedProjectName', 'status']) item[key] = existing[key] ?? item[key];
+      }
+      const changes = importFieldChanges(existing, item);
       if (existing) { Object.assign(existing, { ...item, id: existing.id, createdAt: existing.createdAt }); result.updated++; }
-      else { item.id = uid(); items.push(item); result.added++; }
+      else { item.id = uid(); items.push(item); byIdentity.set(identity, [item]); result.added++; }
       const owner = existing || item;
       if (replaceRelations) {
         const oldRelations = updatedRelations.get(owner.id) || originalRelations.filter(row => row.boqLibraryItemId === owner.id);
@@ -169,14 +190,14 @@ export const boqLibraryService = {
         updatedRelations.set(owner.id, nextRelations);
       }
       result.success++;
-      result.rows.push({ index, status: 'committed', issues });
+      result.rows.push({ index, status: existing ? 'updated' : 'created', targetId: owner.id, alternatives: match.alternatives, changes, issues });
     });
     const relations = originalRelations.filter(row => !updatedRelations.has(row.boqLibraryItemId)).concat([...updatedRelations.values()].flat());
     try {
-      await boqLibraryRepo.replaceAll(items);
-      if (updatedRelations.size) await boqLibraryQuotaRelationRepo.replaceAll(relations);
+      if (result.success) await repos.boqLibraryRepo.replaceAll(items);
+      if (updatedRelations.size) await repos.boqLibraryQuotaRelationRepo.replaceAll(relations);
     } catch (cause) {
-      const rollback = await Promise.allSettled([boqLibraryRepo.replaceAll(originalItems), boqLibraryQuotaRelationRepo.replaceAll(originalRelations)]);
+      const rollback = await Promise.allSettled([repos.boqLibraryRepo.replaceAll(originalItems), repos.boqLibraryQuotaRelationRepo.replaceAll(originalRelations)]);
       const message = rollback.some(result => result.status === 'rejected')
         ? '清单导入失败，原数据未能完全恢复'
         : '清单导入失败，已恢复导入前数据';

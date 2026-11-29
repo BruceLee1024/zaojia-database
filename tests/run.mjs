@@ -302,7 +302,7 @@ function testMappingTemplates() {
 
 function testImportPricingRules() {
   assert.deepEqual(resolveImportPricing({ qty: 10, unitPrice: 25 }), {
-    qty: 10, unitPrice: 25, sourceAmount: 0, calculatedAmount: 250, amount: 250, derivedUnitPrice: false,
+    qty: 10, unitPrice: 25, sourceAmount: null, calculatedAmount: 250, amount: 250, derivedUnitPrice: false,
   });
   assert.equal(resolveImportPricing({ qty: 10, unitPrice: 25, amount: 260, amountRule: 'sourceAmount' }).amount, 260);
   const derived = resolveImportPricing({ qty: 8, amount: 400, amountRule: 'deriveUnitPrice' });

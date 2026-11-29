@@ -1,3 +1,4 @@
+import { finiteAmount } from '../utils/costing.js?v=6.15';
 // Excel 导入字段映射：表头语义与样本值双重校验，默认只确认高置信字段。
 import { getImportSchema } from './importSchemaService.js?v=6.15&build=20261127r1';
 
@@ -152,10 +153,10 @@ export function applyMappingTemplate(template, headers = [], sampleRows = []) {
   return { mapping, fields, fixedValues: { ...(template?.fixedValues || {}) }, amountRule: template?.amountRule || 'calculated' };
 }
 
-export function resolveImportPricing({ qty = 0, unitPrice = 0, amount = 0, amountRule = 'calculated' } = {}) {
+export function resolveImportPricing({ qty = 0, unitPrice = 0, amount = null, amountRule = 'calculated' } = {}) {
   const numericQty = Number(qty) || 0;
   const sourceUnitPrice = Number(unitPrice) || 0;
-  const sourceAmount = Number(amount) || 0;
+  const sourceAmount = finiteAmount(amount);
   const derivedUnitPrice = amountRule === 'deriveUnitPrice' && !sourceUnitPrice && numericQty > 0 && sourceAmount > 0
     ? sourceAmount / numericQty
     : sourceUnitPrice;
@@ -165,7 +166,7 @@ export function resolveImportPricing({ qty = 0, unitPrice = 0, amount = 0, amoun
     unitPrice: derivedUnitPrice,
     sourceAmount,
     calculatedAmount,
-    amount: amountRule === 'sourceAmount' && sourceAmount > 0 ? sourceAmount : calculatedAmount,
+    amount: amountRule === 'sourceAmount' && sourceAmount !== null ? sourceAmount : calculatedAmount,
     derivedUnitPrice: Boolean(amountRule === 'deriveUnitPrice' && !sourceUnitPrice && numericQty > 0 && sourceAmount > 0),
   };
 }

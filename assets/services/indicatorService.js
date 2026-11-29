@@ -1,3 +1,4 @@
+import { storedLineAmount } from '../utils/costing.js?v=6.15';
 // 指标服务
 import { projectRepo, boqRepo, indicatorRepo, dataFactRepo } from '../data/repository.js?v=6.15';
 import { stats, categoryGuess } from '../utils/stats.js?v=6.15';
@@ -167,7 +168,7 @@ function categoryTotals(lines) {
   const groups = {};
   lines.forEach(line => {
     const cat = line.majorCategory || line.category || categoryGuess(line.name);
-    groups[cat] = (groups[cat] || 0) + Number(line.amount || 0);
+    groups[cat] = (groups[cat] || 0) + storedLineAmount(line);
   });
   return groups;
 }

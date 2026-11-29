@@ -11,7 +11,7 @@ import { normalizeQuotaBreakdown, QUOTA_BREAKDOWN_KEYS } from '../utils/quotaBre
 const now = () => new Date().toISOString();
 
 export function parseQuotaUnit(unit = '') {
-  const text = String(unit || '').trim();
+  const text = String(unit || '').trim().replace(/[０-９．]/g, char => char.normalize('NFKC'));
   const match = /^(\d+(?:\.\d+)?)\s*(.+)$/.exec(text);
   if (!match) return { unitBase: 1, normalizedUnit: text };
   const unitBase = Number(match[1]);

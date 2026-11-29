@@ -9,7 +9,7 @@ import {
   dataQualityReportRepo,
 } from '../data/repository.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
-import { calculateAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { finiteAmount, storedLineAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { indicatorService } from './indicatorService.js?v=6.15';
 
@@ -17,22 +17,28 @@ const FORMAL_SOURCES = new Set(['archived_project', 'version']);
 const PIPELINE_STAGES = ['采集', '标准化', '质量检查', '沉淀入库', '指标重建'];
 
 export const dataEngineService = {
-  async ingestBOQ(projectId, source = {}) {
-    const lines = source.lines || await boqRepo.byProject(projectId);
-    const job = await createJob('ingest_boq', { projectId, sourceType: source.sourceType || 'current_boq', sourceId: source.sourceId || projectId, stages: stageLog(['采集']) });
-    const candidates = lines.map(line => makeLineFact(line, {
-      sourceType: source.sourceType || 'current_boq',
-      sourceId: source.sourceId || projectId,
-      projectId,
-      jobId: job.id,
-      status: 'candidate',
-    }));
-    await touchJobStage(job.id, '标准化');
-    await replaceCandidates(projectId, candidates, source.sourceType || 'current_boq', source.sourceId || projectId);
-    await touchJobStage(job.id, '沉淀入库');
-    const report = await this.analyzeQuality({ projectId, sourceType: source.sourceType || 'current_boq', sourceId: source.sourceId || projectId, jobId: job.id, lines });
-    await touchJobStage(job.id, '质量检查');
-    await finishJob(job.id, { status: 'success', candidateCount: candidates.length, reportId: report.id, qualityScore: report.qualityScore });
+  async ingestBOQ(projectId, source = {}, repos = { boqRepo, dataCandidateRepo, dataFactRepo, dataQualityReportRepo, dataJobRepo }) {
+    const sourceType = source.sourceType || 'current_boq';
+    const sourceId = source.sourceId || projectId;
+    const projectLines = source.lines ?? await repos.boqRepo.byProject(projectId);
+    const batchId = source.batchId || (sourceType === 'unified_table_import' ? source.sourceId : '');
+    const lines = batchId ? projectLines.filter(line => line.batchId === batchId && !line.restoredFromVersionId) : projectLines;
+    const meta = { projectId, sourceType, sourceId, batchId: batchId || '', sourceName: source.sourceName || '' };
+    const job = { ...meta, id: batchId || uid(), type: 'ingest_boq', status: 'success', stages: stageLog(PIPELINE_STAGES.slice(0, 4)),
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+    const [all, facts] = await Promise.all([repos.dataCandidateRepo.all(), repos.dataFactRepo.all()]);
+    const belongs = fact => fact.projectId === projectId && fact.sourceType === sourceType && fact.sourceId === sourceId;
+    const previous = new Map(all.filter(belongs).map(fact => [fact.lineageId || lineageFor(fact), fact]));
+    const promoted = new Set(facts.filter(belongs).map(fact => fact.lineageId || lineageFor(fact)));
+    const candidates = lines.map(line => makeLineFact(line, { ...meta, jobId: job.id, status: 'candidate' }))
+      .filter(fact => !promoted.has(fact.lineageId)).map(fact => {
+        const old = previous.get(fact.lineageId);
+        return old ? { ...fact, id: old.id, createdAt: old.createdAt, status: old.status } : fact;
+      });
+    await repos.dataCandidateRepo.replaceAll([...all.filter(fact => !belongs(fact)), ...candidates]);
+    const report = await this.analyzeQuality({ ...meta, jobId: job.id, lines }, repos.dataQualityReportRepo);
+    Object.assign(job, { candidateCount: candidates.length, reportId: report.id, qualityScore: report.qualityScore });
+    await repos.dataJobRepo.replaceAll([...(await repos.dataJobRepo.all()).filter(item => item.id !== job.id), job]);
     return { job, candidates, report };
   },
 
@@ -83,9 +89,9 @@ export const dataEngineService = {
     return { job, facts, report };
   },
 
-  async analyzeQuality(scope = {}) {
+  async analyzeQuality(scope = {}, reportRepo = dataQualityReportRepo) {
     const lines = scope.lines || (scope.projectId ? await boqRepo.byProject(scope.projectId) : await boqRepo.all());
-    const project = scope.project || (scope.projectId ? await projectRepo.findById(scope.projectId) : null);
+    const project = scope.project || (!scope.batchId && scope.projectId ? await projectRepo.findById(scope.projectId) : null);
     const duplicateKeys = new Map();
     lines.forEach(line => {
       const key = [line.code, line.name, line.feature, line.unit].map(v => String(v || '').trim()).join('|');
@@ -104,7 +110,8 @@ export const dataEngineService = {
     const matched = lines.length - unmatchedQuota.length;
     const qualityScore = scoreQuality(lines.length, { missingPrice: missingPrice.length, zeroQty: zeroQty.length, unmatchedQuota: unmatchedQuota.length, duplicateLines: duplicates.length, zeroTotal: project && !(Number(project.totalCost) > 0) });
     const report = {
-      id: uid(),
+      id: scope.batchId || uid(), scope: scope.batchId ? 'batch' : scope.projectId ? 'project' : 'database',
+      sourceName: scope.sourceName || '', batchId: scope.batchId || '',
       projectId: scope.projectId || '',
       versionId: scope.versionId || '',
       sourceType: scope.sourceType || 'manual_scan',
@@ -122,7 +129,8 @@ export const dataEngineService = {
       recommendations: recommendationsFor(issues),
       createdAt: new Date().toISOString(),
     };
-    await dataQualityReportRepo.upsert(report);
+    if (scope.batchId) await reportRepo.replaceAll([...(await reportRepo.all()).filter(item => item.id !== report.id), report]);
+    else await reportRepo.upsert(report);
     return report;
   },
 
@@ -230,7 +238,7 @@ export const dataEngineService = {
 
 function makeProjectFact(source, meta) {
   const lines = source.lines || [];
-  const totalCost = Number(source.totalCost || lines.reduce((s, line) => s + Number(line.amount || 0), 0));
+  const totalCost = finiteAmount(source.totalCost) ?? lines.reduce((s, line) => s + storedLineAmount(line), 0);
   return {
     id: uid(),
     factType: 'project_cost',
@@ -258,7 +266,7 @@ function makeProjectFact(source, meta) {
 }
 
 function makeLineFact(line, meta) {
-  const amount = calculateAmount(line.qty, line.unitPrice, line.factor || 1);
+  const amount = storedLineAmount(line);
   return {
     id: uid(),
     factType: 'boq_line',
@@ -281,7 +289,9 @@ function makeLineFact(line, meta) {
       qty: Number(line.qty || 0),
       factor: Number(line.factor || 1),
       unitPrice: Number(line.unitPrice || 0),
-      amount,
+      amount, amountRule: line.amountRule || '', sourceAmount: line.sourceAmount ?? null,
+      batchId: line.batchId || '', sourceName: line.sourceName || '', sheetName: line.sourceSheetName || line.sheetName || '',
+      regionId: line.regionId || '', sourceRowNumbers: line.sourceRowNumbers || (line.sourceRowNumber ? [line.sourceRowNumber] : []),
       category: line.majorCategory || line.category || categoryGuess(line.name || ''),
     },
     quality: qualityForLine(line),
@@ -295,7 +305,7 @@ function categoryFacts(lines, meta) {
   const groups = {};
   lines.forEach(line => {
     const cat = line.majorCategory || line.category || categoryGuess(line.name || '');
-    groups[cat] = (groups[cat] || 0) + Number(line.amount || calculateAmount(line.qty, line.unitPrice, line.factor || 1));
+    groups[cat] = (groups[cat] || 0) + storedLineAmount(line);
   });
   return Object.entries(groups).map(([category, amount]) => ({
     id: uid(),
@@ -350,14 +360,6 @@ async function replaceFacts(facts, sourceType, sourceId) {
   await dataFactRepo.replaceAll([
     ...all.filter(f => !(f.sourceType === sourceType && f.sourceId === sourceId)),
     ...facts,
-  ]);
-}
-
-async function replaceCandidates(projectId, candidates, sourceType, sourceId) {
-  const all = await dataCandidateRepo.all();
-  await dataCandidateRepo.replaceAll([
-    ...all.filter(f => !(f.projectId === projectId && f.sourceType === sourceType && f.sourceId === sourceId)),
-    ...candidates,
   ]);
 }
 
