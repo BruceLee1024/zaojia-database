@@ -1669,7 +1669,31 @@ async function testExperienceService() {
   assert.equal(draft.extractionScore >= 70, true);
   assert.equal(Array.isArray(draft.extractionGaps), true);
 
-  const card = await experienceService.confirmCard(session.id, { title: 'AAO 水厂防水报价复盘' });
+  const revisedTitle = 'AAO 水厂防水报价复盘';
+  const revisedLesson = '池壁防水先核对施工界面，再按迎水面和背水面分别组价。';
+  await experienceService.saveProgress(session.id, {
+    draftPatch: { title: revisedTitle, lesson: '', risks: '' },
+  });
+  const pending = await repo.experienceSessionRepo.findById(session.id);
+  assert.equal(pending.status, 'draft_ready');
+  assert.equal(pending.draft.lesson, '');
+  assert.equal((await repo.experienceCardRepo.all()).length, 0);
+  await assert.rejects(experienceService.confirmCard(session.id), /请补充标题和经验结论/);
+  const [, regenerated] = await Promise.all([
+    experienceService.saveProgress(session.id, { draftPatch: { lesson: revisedLesson } }),
+    experienceService.draftCard(session.id, { boundary: '仅适用于穿墙节点已确认的现浇池壁。' }),
+  ]);
+  assert.equal(regenerated.title, revisedTitle);
+  assert.equal(regenerated.lesson, revisedLesson);
+  assert.equal(regenerated.risks, '');
+  assert.equal(regenerated.applicability, '仅适用于穿墙节点已确认的现浇池壁。');
+
+  const [card, repeatedConfirmation] = await Promise.all([
+    experienceService.confirmCard(session.id, {}, { nextRisk: '现场签证应保留止水带单列的确认单。' }),
+    experienceService.confirmCard(session.id, { title: '重复提交' }),
+  ]);
+  assert.equal(repeatedConfirmation.id, card.id);
+  assert.equal(repeatedConfirmation.title, 'AAO 水厂防水报价复盘');
   assert.equal(card.status, 'confirmed');
   assert.equal(card.reviewStatus, 'confirmed');
   assert.equal(card.knowledgeType, '经验卡');
@@ -1686,6 +1710,8 @@ async function testExperienceService() {
   assert.equal((await repo.experienceCardRepo.all()).length, 1);
   const updatedSession = await repo.experienceSessionRepo.findById(session.id);
   assert.equal(updatedSession.status, 'confirmed');
+  assert.equal(updatedSession.answers.nextRisk, '现场签证应保留止水带单列的确认单。');
+  await assert.rejects(experienceService.saveProgress(session.id, { draftPatch: { lesson: '过期的编辑' } }), /复盘已入库/);
 
   const hits = await experienceService.searchCards('防水 经验', { type: '水厂', process: 'AAO' });
   assert.equal(hits.length, 1);
@@ -1720,6 +1746,26 @@ async function testExperienceService() {
   const needsReview = await experienceService.markNeedsReview(card.id, '市场价变化后复核');
   assert.equal(needsReview.reviewStatus, 'needs_review');
   assert.equal(needsReview.reviewNote, '市场价变化后复核');
+  const [revised, reusedAfterRevision] = await Promise.all([
+    experienceService.updateCard(card.id, {
+      title: '穿墙节点计价', lesson: '按最新核对的节点口径拆分池壁防水与套管价格。', applicability: '',
+    }),
+    experienceService.recordReuse(card.id),
+  ]);
+  assert.equal(revised.id, card.id);
+  assert.equal(revised.sessionId, session.id);
+  assert.equal(revised.versionId, card.versionId);
+  assert.equal(revised.confirmedAt, card.confirmedAt);
+  assert.equal(revised.reviewStatus, 'needs_review');
+  assert.equal(revised.reviewNote, needsReview.reviewNote);
+  assert.deepEqual(revised.evidenceRefs, card.evidenceRefs);
+  assert.equal(revised.extraction.gaps.some(gap => gap.key === 'boundary'), true);
+  assert.equal(reusedAfterRevision.reuseCount, 3);
+  const revisionResults = await experienceService.listKnowledgeBase({ keyword: '穿墙节点计价' });
+  assert.equal(revisionResults.items[0].id, card.id);
+  assert.equal(revisionResults.items[0].lesson, revised.lesson);
+  await assert.rejects(experienceService.updateCard(card.id, { lesson: ' ' }), /请补充标题和经验结论/);
+  assert.equal((await repo.experienceCardRepo.findById(card.id)).lesson, revised.lesson);
   const archivedCard = await experienceService.archiveCard(card.id);
   assert.equal(archivedCard.reviewStatus, 'archived');
   const afterArchiveHits = await experienceService.searchCards('防水 经验', { type: '水厂', process: 'AAO' });

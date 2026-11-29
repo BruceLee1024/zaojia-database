@@ -202,7 +202,11 @@ async function testRouteRenderersAcceptWorkspace() {
     boq: [/const document = scopedDom\(workspace\)/],
     costEstimation: [/const document = scopedDom\(workspace\)/],
     indicators: [/expose\(workspace\)/, /drawCharts\(workspace\)/],
-    experience: [/bindExperiencePage\(projects, document\)/, /bindReviewWorkspace\([^;]*document\)/],
+    experience: [
+      /bindLibrary\(workspace, selected\)/,
+      /function bindLibrary\(workspace, card\)\s*{\s*const document = scopedDom\(workspace\)/,
+      /bindReviewWorkspace\(sessions, cards, projectRows, currentProject, benchmark, scopedDom\(workspace\)\)/,
+    ],
     settings: [/bindSettingsEvents\(document\)/, /bindTabEvents\(document\)/],
     resources: [/exposeActions\(workspace, generation\)/, /await refresh\(workspace, generation\)/, /loadPriceHistory\([^;]*workspace[^;]*\)/, /document: scopedDom\(workspace\)/],
     resourceImport: [/exposeActions\(workspace\)/, /await paint\(workspace\)/],

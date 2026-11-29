@@ -28,6 +28,18 @@ const GAP_QUESTIONS = {
   reuse: { id: 'followup_reuse', label: '复用条件', prompt: '以后遇到什么项目类型、工艺或清单特征时，可以优先引用这条经验？' },
 };
 
+const pendingConfirmations = new Map();
+const NOTE_FIELDS = ['title', 'lesson', 'applicability', 'risks', 'evidence'];
+const DRAFT_FIELDS = [...NOTE_FIELDS, 'category', 'tags', 'trigger', 'expiresAt', 'confidence'];
+let reviewWrites = Promise.resolve();
+
+// The repositories write whole collections. Keep their read/modify/write steps in order.
+function enqueueReviewWrite(operation) {
+  const write = reviewWrites.then(operation);
+  reviewWrites = write.catch(() => {});
+  return write;
+}
+
 export const experienceService = {
   async startReview({ projectId, versionId = '', sourceType = 'manual_review' } = {}) {
     const [project, lines, version, reports] = await Promise.all([
@@ -59,97 +71,83 @@ export const experienceService = {
       updatedAt: now,
     };
     session.extraction = assessExtraction(session);
-    await experienceSessionRepo.upsert(session);
+    await enqueueReviewWrite(() => experienceSessionRepo.upsert(session));
     return session;
   },
 
-  async draftCard(sessionId, answers = {}) {
-    const session = await experienceSessionRepo.findById(sessionId);
-    if (!session) throw new Error('复盘会话不存在');
-    const mergedAnswers = { ...(session.answers || {}), ...answers };
-    let draft = await draftWithLLM(session, mergedAnswers);
-    if (!draft) draft = localDraft(session, mergedAnswers);
-    draft = withExtraction(normalizeDraft(draft, session), session, mergedAnswers);
-    const now = new Date().toISOString();
-    await experienceSessionRepo.update(sessionId, {
-      answers: mergedAnswers,
-      draft,
-      extraction: draft.extraction,
-      status: 'draft_ready',
-      updatedAt: now,
+  saveProgress(sessionId, { answers = {}, draftPatch } = {}) {
+    return enqueueReviewWrite(async () => {
+      const session = await findOpenSession(sessionId);
+      const changes = { answers: { ...session.answers, ...answers }, updatedAt: new Date().toISOString() };
+      if (draftPatch) {
+        if (!session.draft) throw new Error('请先生成草稿');
+        const draftEdits = { ...session.draftEdits };
+        for (const field of DRAFT_FIELDS) {
+          if (Object.hasOwn(draftPatch, field)) draftEdits[field] = draftPatch[field];
+        }
+        const draft = withExtraction({ ...session.draft, ...draftEdits }, session, changes.answers);
+        Object.assign(changes, { draft, draftEdits, extraction: draft.extraction });
+      }
+      return experienceSessionRepo.update(sessionId, changes);
     });
-    return draft;
+  },
+
+  async draftCard(sessionId, answers = {}) {
+    const session = await findOpenSession(sessionId);
+    const mergedAnswers = { ...session.answers, ...answers };
+    const generated = await draftWithLLM(session, mergedAnswers) || localDraft(session, mergedAnswers);
+    return enqueueReviewWrite(async () => {
+      const current = await findOpenSession(sessionId);
+      const latestAnswers = mergeNewerAnswers(session, current, mergedAnswers);
+      const draft = withExtraction({ ...normalizeDraft(generated, current), ...current.draftEdits }, current, latestAnswers);
+      await experienceSessionRepo.update(sessionId, {
+        answers: latestAnswers,
+        draft,
+        extraction: draft.extraction,
+        status: 'draft_ready',
+        updatedAt: new Date().toISOString(),
+      });
+      return draft;
+    });
   },
 
   async refineQuestions(sessionId, answers = {}) {
-    const session = await experienceSessionRepo.findById(sessionId);
-    if (!session) throw new Error('复盘会话不存在');
-    const mergedAnswers = { ...(session.answers || {}), ...answers };
+    const session = await findOpenSession(sessionId);
+    const mergedAnswers = { ...session.answers, ...answers };
     const followUpResult = await generateFollowUpQuestions(session, mergedAnswers);
-    const currentQuestions = session.questions || [];
-    const existingIds = new Set(currentQuestions.map(q => q.id));
-    const followUps = followUpResult.questions
-      .filter(q => !existingIds.has(q.id))
-      .map((q, index) => ({
-        ...q,
-        id: q.id || `follow_up_${index + 1}`,
-        level: 'L2',
-      }))
-      .slice(0, 2);
-    const updatedQuestions = [...currentQuestions, ...followUps];
-    const extraction = assessExtraction({ ...session, questions: updatedQuestions }, mergedAnswers, session.draft);
-    const now = new Date().toISOString();
-    const updated = {
-      ...session,
-      answers: mergedAnswers,
-      questions: updatedQuestions,
-      followUpSource: followUpResult.source,
-      extraction,
-      status: 'follow_up',
-      updatedAt: now,
-    };
-    await experienceSessionRepo.update(sessionId, {
-      answers: updated.answers,
-      questions: updated.questions,
-      followUpSource: updated.followUpSource,
-      extraction: updated.extraction,
-      status: updated.status,
-      updatedAt: now,
+    return enqueueReviewWrite(async () => {
+      const current = await findOpenSession(sessionId);
+      const currentQuestions = current.questions || [];
+      const existingIds = new Set(currentQuestions.map(q => q.id));
+      const followUps = followUpResult.questions
+        .filter(q => !existingIds.has(q.id))
+        .map((q, index) => ({
+          ...q,
+          id: q.id || `follow_up_${index + 1}`,
+          level: 'L2',
+        }))
+        .slice(0, 2);
+      const questions = [...currentQuestions, ...followUps];
+      const latestAnswers = mergeNewerAnswers(session, current, mergedAnswers);
+      const extraction = assessExtraction({ ...current, questions }, latestAnswers, current.draft);
+      return experienceSessionRepo.update(sessionId, {
+        answers: latestAnswers,
+        questions,
+        followUpSource: followUpResult.source,
+        extraction,
+        status: 'follow_up',
+        updatedAt: new Date().toISOString(),
+      });
     });
-    return updated;
   },
 
-  async confirmCard(sessionId, patch = {}) {
-    const session = await experienceSessionRepo.findById(sessionId);
-    if (!session) throw new Error('复盘会话不存在');
-    const draft = withExtraction(normalizeDraft({ ...(session.draft || localDraft(session, session.answers || {})), ...patch }, session), session, session.answers || {});
-    const now = new Date().toISOString();
-    const card = {
-      id: uid(),
-      ...knowledgeFields(draft, session),
-      ...extractionFields(draft.extraction),
-      projectId: session.projectId,
-      projectNameSnapshot: session.projectNameSnapshot || '',
-      versionId: session.versionId || '',
-      versionNameSnapshot: session.versionNameSnapshot || '',
-      sessionId,
-      sourceType: session.sourceType || 'manual_review',
-      status: 'confirmed',
-      reviewStatus: 'confirmed',
-      confirmedAt: now,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await experienceCardRepo.upsert(card);
-    await experienceSessionRepo.update(sessionId, {
-      status: 'confirmed',
-      draft,
-      extraction: draft.extraction,
-      confirmedCardId: card.id,
-      confirmedAt: now,
-      updatedAt: now,
-    });
-    return card;
+  confirmCard(sessionId, patch = {}, answers = {}) {
+    if (!pendingConfirmations.has(sessionId)) {
+      const write = enqueueReviewWrite(() => confirmSessionCard(sessionId, patch, answers))
+        .finally(() => pendingConfirmations.delete(sessionId));
+      pendingConfirmations.set(sessionId, write);
+    }
+    return pendingConfirmations.get(sessionId);
   },
 
   async searchCards(query = '', context = {}) {
@@ -190,13 +188,17 @@ export const experienceService = {
     };
   },
 
-  async updateCard(id, patch = {}) {
-    const cards = await experienceCardRepo.all();
-    const current = cards.find(card => card.id === id);
-    if (!current) throw new Error('经验卡不存在');
-    const normalized = normalizeCard({ ...current, ...patch, updatedAt: new Date().toISOString() });
-    await experienceCardRepo.update(id, normalized);
-    return normalized;
+  updateCard(id, patch = {}) {
+    return enqueueReviewWrite(async () => {
+      const current = await experienceCardRepo.findById(id);
+      if (!current) throw new Error('经验卡不存在');
+      const normalized = normalizeCard({ ...current, ...patch, updatedAt: new Date().toISOString() });
+      if (NOTE_FIELDS.some(field => Object.hasOwn(patch, field))) {
+        validateNoteContent(normalized);
+        Object.assign(normalized, extractionFields(assessCardExtraction(normalized)));
+      }
+      return experienceCardRepo.update(id, normalized);
+    });
   },
 
   async markNeedsReview(id, note = '') {
@@ -207,16 +209,17 @@ export const experienceService = {
     return await this.updateCard(id, { reviewStatus: 'archived', status: 'archived' });
   },
 
-  async recordReuse(id) {
-    const current = normalizeCard(await experienceCardRepo.findById(id));
-    if (!current) return null;
-    const patch = {
-      reuseCount: Number(current.reuseCount || 0) + 1,
-      lastUsedAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    await experienceCardRepo.update(id, patch);
-    return { ...current, ...patch };
+  recordReuse(id) {
+    return enqueueReviewWrite(async () => {
+      const current = await experienceCardRepo.findById(id);
+      if (!current) return null;
+      const now = new Date().toISOString();
+      return normalizeCard(await experienceCardRepo.update(id, {
+        reuseCount: Number(current.reuseCount || 0) + 1,
+        lastUsedAt: now,
+        updatedAt: now,
+      }));
+    });
   },
 
   async dashboard() {
@@ -236,6 +239,77 @@ export const experienceService = {
     };
   },
 };
+
+async function findOpenSession(sessionId) {
+  const session = await experienceSessionRepo.findById(sessionId);
+  if (!session) throw new Error('复盘会话不存在');
+  if (session.status === 'confirmed') throw new Error('复盘已入库，可在经验库修订笔记');
+  return session;
+}
+
+function mergeNewerAnswers(original, current, submitted) {
+  const merged = { ...submitted };
+  for (const [id, answer] of Object.entries(current.answers || {})) {
+    if (answer !== original.answers?.[id]) merged[id] = answer;
+  }
+  return merged;
+}
+
+function validateNoteContent(note) {
+  if (!String(note.title || '').trim() || !String(note.lesson || '').trim()) {
+    throw new Error('请补充标题和经验结论');
+  }
+}
+
+async function confirmSessionCard(sessionId, patch, answers) {
+  const session = await experienceSessionRepo.findById(sessionId);
+  if (!session) throw new Error('复盘会话不存在');
+  const linked = session.confirmedCardId ? await experienceCardRepo.findById(session.confirmedCardId) : null;
+  const saved = linked || (await experienceCardRepo.byProject(session.projectId)).find(card => card.sessionId === sessionId);
+  if (saved) {
+    if (session.status !== 'confirmed' || session.confirmedCardId !== saved.id) {
+      await experienceSessionRepo.update(sessionId, {
+        status: 'confirmed',
+        confirmedCardId: saved.id,
+        confirmedAt: saved.confirmedAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    return saved;
+  }
+  const mergedAnswers = { ...session.answers, ...answers };
+  const finalDraft = { ...(session.draft || localDraft(session, mergedAnswers)), ...patch };
+  validateNoteContent(finalDraft);
+  const draft = withExtraction(normalizeDraft(finalDraft, session), session, mergedAnswers);
+  const now = new Date().toISOString();
+  const card = {
+    id: uid(),
+    ...knowledgeFields(draft, session),
+    ...extractionFields(draft.extraction),
+    projectId: session.projectId,
+    projectNameSnapshot: session.projectNameSnapshot || '',
+    versionId: session.versionId || '',
+    versionNameSnapshot: session.versionNameSnapshot || '',
+    sessionId,
+    sourceType: session.sourceType || 'manual_review',
+    status: 'confirmed',
+    reviewStatus: 'confirmed',
+    confirmedAt: now,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await experienceCardRepo.upsert(card);
+  await experienceSessionRepo.update(sessionId, {
+    status: 'confirmed',
+    answers: mergedAnswers,
+    draft,
+    extraction: draft.extraction,
+    confirmedCardId: card.id,
+    confirmedAt: now,
+    updatedAt: now,
+  });
+  return card;
+}
 
 function buildContext(project, lines = [], version = null, reports = []) {
   const totalCost = version ? Number(version.totalCost || 0) : lines.reduce((s, line) => s + Number(line.amount || calculateAmount(line.qty, line.unitPrice, line.factor)), 0);

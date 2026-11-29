@@ -23,6 +23,7 @@ export const esc = s => (s ?? '').toString().replace(/[&<>"']/g, c => ({
 }[c]));
 
 let modalReturnFocus = null;
+let modalOnDismiss = null;
 
 export function toast(msg, type = 'info') {
   const t = document.createElement('div');
@@ -34,8 +35,9 @@ export function toast(msg, type = 'info') {
   setTimeout(() => t.remove(), 2200);
 }
 
-export function openModal(title, bodyHtml, footHtml = '') {
+export function openModal(title, bodyHtml, footHtml = '', { onDismiss = null } = {}) {
   modalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  modalOnDismiss = onDismiss;
   $('#modalTitle').textContent = title;
   $('#modalBody').innerHTML = bodyHtml;
   $('#modalFoot').innerHTML = footHtml;
@@ -48,7 +50,9 @@ export function openModal(title, bodyHtml, footHtml = '') {
   }, 0);
 }
 
-export function closeModal() {
+export function closeModal({ skipDismiss = false } = {}) {
+  if (!skipDismiss && modalOnDismiss) return modalOnDismiss();
+  modalOnDismiss = null;
   const modal = $('#modal');
   modal.classList.add('hidden');
   modal.setAttribute('aria-hidden', 'true');
