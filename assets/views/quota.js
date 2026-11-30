@@ -110,7 +110,7 @@ export async function render(workspace = document.getElementById('workspace'), {
 
         <div class="library-filter-row">
           <div class="relative min-w-0">
-            <input id="qKw" value="${esc(filterState.keyword)}" placeholder="搜索定额编码、名称、特征或标签"
+            <input id="qKw" value="${esc(filterState.keyword)}" placeholder="搜索编码、名称、特征、地区或版本"
               class="h-10 w-full border border-slate-300 bg-white pl-10 pr-3 text-sm" />
             <span class="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-[19px]">search</span>
           </div>
@@ -240,14 +240,19 @@ function quotaRows(rows) {
       <tr class="border-b border-slate-100 cursor-pointer ${active ? 'bg-teal-50/80 shadow-[inset_3px_0_0_#0f766e]' : 'hover:bg-slate-50'}" onclick="window.__quota.select('${it.id}')">
         <td class="py-2.5 px-3"><span class="badge badge-gray">${esc(it.specialty || '通用')}</span></td>
         <td class="py-2.5 px-3"><span class="badge badge-blue">${esc(it.category || '未分类')}</span></td>
-        <td class="px-3 font-semibold text-slate-800 truncate" title="${esc(it.name)}">${esc(it.name)}</td>
+        <td class="px-3 font-semibold text-slate-800 truncate" title="${esc(it.name)}">${esc(it.name)}${quotaEditionLabel(it)}</td>
         <td class="px-3 text-slate-600 truncate" title="${esc(it.feature || '')}">${esc(it.feature || '-')}</td>
         <td class="px-3 font-medium text-slate-700">${esc(it.unit || '-')}</td>
-        <td class="px-3 text-right tabular-nums text-slate-900">${missing ? '-' : fmtMoney(it.priceTotal)}</td>
+        <td class="px-3 text-right tabular-nums text-slate-900">${missing ? '-' : fmtMoney(it.priceTotal, it.currency)}</td>
         <td class="px-3 text-center">${priceBadge(it)}</td>
       </tr>
     `;
   }).join('');
+}
+
+function quotaEditionLabel(item) {
+  const label = [item.code, item.applicableRegion, item.edition].filter(Boolean).join(' · ');
+  return label ? `<span class="block truncate text-xs font-normal text-slate-500">${esc(label)}</span>` : '';
 }
 
 function quotaMobileCards(rows) {
@@ -255,7 +260,7 @@ function quotaMobileCards(rows) {
   return rows.map(it => {
     const missing = isQuotaMissing(it);
     return `<button type="button" class="w-full px-4 py-3 text-left hover:bg-teal-50/50" data-mobile-quota="${esc(it.id)}">
-      <div class="flex items-start gap-3"><div class="min-w-0 flex-1"><div class="flex items-center gap-2"><span class="badge badge-gray">${esc(it.specialty || '通用')}</span><span class="badge badge-blue">${esc(it.category || '未分类')}</span>${priceBadge(it)}</div><div class="mt-2 truncate font-semibold text-slate-900">${esc(it.name || '未命名定额')}</div><div class="mt-1 line-clamp-2 text-xs leading-5 text-slate-500">${esc(it.feature || '未填写项目特征')}</div></div><div class="shrink-0 text-right"><div class="text-xs text-slate-500">${esc(it.unit || '-')}</div><div class="mt-2 font-semibold tabular-nums ${missing ? 'text-amber-700' : 'text-slate-900'}">${missing ? '待补价' : fmtMoney(it.priceTotal)}</div><span class="material-symbols-outlined mt-2 text-slate-400" aria-hidden="true">chevron_right</span></div></div>
+      <div class="flex items-start gap-3"><div class="min-w-0 flex-1"><div class="flex items-center gap-2"><span class="badge badge-gray">${esc(it.specialty || '通用')}</span><span class="badge badge-blue">${esc(it.category || '未分类')}</span>${priceBadge(it)}</div><div class="mt-2 truncate font-semibold text-slate-900">${esc(it.name || '未命名定额')}${quotaEditionLabel(it)}</div><div class="mt-1 line-clamp-2 text-xs leading-5 text-slate-500">${esc(it.feature || '未填写项目特征')}</div></div><div class="shrink-0 text-right"><div class="text-xs text-slate-500">${esc(it.unit || '-')}</div><div class="mt-2 font-semibold tabular-nums ${missing ? 'text-amber-700' : 'text-slate-900'}">${missing ? '待补价' : fmtMoney(it.priceTotal, it.currency)}</div><span class="material-symbols-outlined mt-2 text-slate-400" aria-hidden="true">chevron_right</span></div></div>
     </button>`;
   }).join('');
 }
@@ -378,7 +383,7 @@ function inspector(it) {
       <div class="flex-1 min-h-0 overflow-auto scroll-thin p-4 space-y-4">
         <div class="grid grid-cols-3 divide-x divide-slate-200 rounded-lg border border-slate-200 bg-slate-50">
           ${detailMetric('单位', esc(it.unit || '-'))}
-          ${detailMetric('综合单价', missing ? '-' : fmtMoney(it.priceTotal))}
+          ${detailMetric('综合单价', missing ? '-' : fmtMoney(it.priceTotal, it.currency))}
           ${detailMetric('价格状态', PRICE_LABELS[quotaStatus(it)])}
         </div>
 
@@ -390,13 +395,13 @@ function inspector(it) {
 
         <section>
           <div class="mb-3 flex items-center justify-between">
-            <div class="font-semibold text-slate-800">费用拆分（元 / ${esc(it.unit || '单位')}）</div>
-            <div class="text-xs text-slate-500">${rows.length ? '分项合计 ' + fmtMoney(splitTotal) : ''}</div>
+            <div class="font-semibold text-slate-800">费用拆分（${esc(it.currency || 'CNY')} / ${esc(it.unit || '单位')}）</div>
+            <div class="text-xs text-slate-500">${rows.length ? '分项合计 ' + fmtMoney(splitTotal, it.currency) : ''}</div>
           </div>
           <div class="space-y-3">
             ${rows.length ? rows.map(breakdownBar).join('') : '<p class="text-sm text-slate-500">未启用费用拆分</p>'}
             ${rows.length && it.breakdownOrigin ? detailBlock('分项依据', it.breakdownOrigin) : ''}
-            ${rows.length && !missing && splitTotal !== roundMoney(quotaPrice(it)) ? `<p class="text-xs text-amber-800">分项合计 ${fmtMoney(splitTotal)}，项目按综合单价 ${fmtMoney(quotaPrice(it))} 套用。</p>` : ''}
+            ${rows.length && !missing && splitTotal !== roundMoney(quotaPrice(it)) ? `<p class="text-xs text-amber-800">分项合计 ${fmtMoney(splitTotal, it.currency)}，项目按综合单价 ${fmtMoney(quotaPrice(it), it.currency)} 套用。</p>` : ''}
           </div>
         </section>
         ${quotaTracePanel(it)}
@@ -645,7 +650,7 @@ function quotaForm(it) {
             <input id="qf_unit" class="mt-1 h-10 w-full border bg-slate-50 px-3 text-sm" value="${esc(it.unit)}" />
           </label>
           <label class="block">
-            <span class="text-xs font-medium text-slate-500">综合单价（元）</span>
+            <span class="text-xs font-medium text-slate-500">综合单价（${esc(it.currency || 'CNY')}）</span>
             <input id="qf_price" oninput="window.__quota.updateBreakdownSum()" placeholder="待补价" type="number" step="0.01" class="mt-1 h-10 w-full border bg-slate-50 px-3 text-sm tabular-nums" value="${isQuotaMissing(it) ? '' : quotaPrice(it)}" />
           </label>
           <label class="block">
@@ -908,7 +913,7 @@ function updateBreakdownSum() {
   const sum = Array.from(document.querySelectorAll('#qf_bd input[data-bd]')).reduce((total, input) => total + (parseFloat(input.value) || 0), 0);
   const price = finiteAmount(document.getElementById('qf_price')?.value);
   const origin = editorState.modalItem?.breakdownOrigin;
-  el.textContent = [origin, `分项合计 ${fmtMoney(sum)}`, price !== null && roundMoney(sum) !== roundMoney(price) ? `项目按综合单价 ${fmtMoney(price)} 套用` : ''].filter(Boolean).join(' · ');
+  el.textContent = [origin, `分项合计 ${fmtMoney(sum, editorState.modalItem?.currency)}`, price !== null && roundMoney(sum) !== roundMoney(price) ? `项目按综合单价 ${fmtMoney(price, editorState.modalItem?.currency)} 套用` : ''].filter(Boolean).join(' · ');
 }
 
 async function saveFromModal() {

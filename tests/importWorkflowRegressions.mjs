@@ -351,6 +351,46 @@ async function quotaIdentitiesAndImpact() {
   assert.deepEqual([chosen.counts.committed, chosen.counts.conflict], [1,0]);
 }
 
+async function quotaEditionsAndRegions() {
+  const header = ['定额编码', '清单名称', '单位', '综合单价', '适用地区', '定额版本', '币种'];
+  const row = (code, price, region, edition, currency = 'CNY') => [code, '池壁卷材', '100m²', price, region, edition, currency];
+  const variants = [row('W1', 100, '四川', '2024'), row('W1', 300, '浙江', '2026'), row('W2', 200, '四川', '2024'), row('W1', 25, '浙江', '2026', 'USD')];
+  const initial = sheetPreview([header, ...variants], 'quota');
+  assert.equal(initial.counts.valid, 4);
+  await commitImport(initial);
+  const stock = await quotaRepo.all();
+  assert.deepEqual(stock.map(q => [q.code, q.priceTotal, q.applicableRegion, q.edition, q.currency]), variants.map(r => [r[0], ...r.slice(3)]));
+  const again = sheetPreview([QUOTA_EXPORT_HEADERS, ...quotaExportRows(stock)], 'quota');
+  assert.deepEqual((await planImport(again)).report.rows.map(r => r.targetId), stock.map(q => q.id));
+  const partial = sheetPreview([header, row('W1', 150, '', '')], 'quota');
+  const [conflict] = (await planImport(partial)).report.rows;
+  assert.equal(conflict.status, 'conflict');
+  assert.deepEqual(conflict.alternatives.map(r => [r.applicableRegion, r.edition]), [['四川','2024'],['浙江','2026']]);
+  await commitImport(partial, { choices: { [partial.rows[0].id]: stock[0].id } });
+  assert.deepEqual((await quotaRepo.all()).map(q => q.priceTotal), [150, 300, 200, 25]);
+  await assert.rejects(quotaResourceService.applyComposition(stock[3].id), /CNY.*USD/);
+  for (const source of [[variants[0], row('W1', 1, '', '')], [row('W1', 1, '', ''), variants[0]]]) {
+    const preview = sheetPreview([header, ...source], 'quota');
+    assert.equal(preview.rows.find(r => !r.data.edition).importable, false);
+  }
+  assert.equal(sheetPreview([header, row('W1', 999, '四川', '2024', 'ZZZ')], 'quota').counts.valid, 0);
+  const bundleHeader = ['层级','编码','名称','单位','工程量','综合单价','适用地区','定额版本','币种'];
+  const bundle = sheetPreview([bundleHeader, ['清单','L','池壁防水','m²',200],
+    ['定额','W1','池壁卷材','100m²',2,310,'浙江','2026','CNY']], 'boq_quota_bundle');
+  const receipt = await commitImport(bundle);
+  assert.equal(receipt.rows[1].targetId, stock[1].id);
+  const [link] = await boqLibraryQuotaRelationRepo.all();
+  assert.deepEqual([link.quotaSnapshot.applicableRegion, link.quotaSnapshot.edition, link.quotaSnapshot.priceTotal], ['浙江','2026',310]);
+  const invalidQty = sheetPreview([bundleHeader, ['清单','L','池壁防水','m²',200],
+    ['定额','W1','池壁卷材','100m²','待核量',990,'浙江','2026','CNY']], 'boq_quota_bundle');
+  assert.equal(invalidQty.rows[1].importable, false);
+  await commitImport(invalidQty);
+  assert.equal((await boqLibraryQuotaRelationRepo.all())[0].id, link.id);
+  const editions = [row('W1', 1, '四川', '2026'), row('W1', 2, '浙江', '2024')];
+  const additions = await planImport(sheetPreview([header, ...editions], 'quota'));
+  assert.deepEqual(additions.report.rows.map(r => r.status), ['created','created']);
+}
+
 async function receiptsAndRecovery() {
   await projectRepo.replaceAll([{ id:'p', name:'项目' }]);
   const a = sheetPreview(amountRows), options = {projectId:'p',batchId:'one'};
@@ -612,7 +652,7 @@ async function resourceCopiesAndBackups() {
 
 const regressionCases = {
   quotaExcelAndPriceTrace, quotaReplacementsAndLineReferences, bundleVariantsAndPriceOnlySync, resourceCopiesAndBackups,
-  amountLineageAndVersions, quotaIdentitiesAndImpact, receiptsAndRecovery, rollbackAndUncertainty,
+  amountLineageAndVersions, quotaIdentitiesAndImpact, quotaEditionsAndRegions, receiptsAndRecovery, rollbackAndUncertainty,
   ambiguousBundleKeepsExistingRelations, resourceTransactionFailure,
   bundleParentBoundaries, conflictingMaterialCode, preserveExistingLibraryLinks, explicitZeroProjectAmount,
   resourceTemplateFieldsAndPercentage, priceValidityPeriods, bareMaterialCsv, largeHeaderGrid,

@@ -9,7 +9,7 @@ import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { normalizeQuotaBreakdown } from '../utils/quotaBreakdown.js?v=6.15';
 import { normalizeSpecialty } from '../utils/specialty.js?v=6.15';
 
-import { quotaIdentity, indexIdentities, resolveImportMatch, importFieldChanges } from './importIdentity.js?v=6.15';
+import { quotaIdentity, quotaMatchesQualifiers, quotaImportCurrency, indexIdentities, resolveImportMatch, importFieldChanges } from './importIdentity.js?v=6.15';
 
 export const quotaService = {
   /** 列出所有定额，支持分类/关键字过滤 */
@@ -175,8 +175,15 @@ export const quotaService = {
         return;
       }
       const specialty = normalizeSpecialty(item.specialty);
+      const currency = quotaImportCurrency(item.currency);
+      if (!currency) {
+        result.failed++;
+        result.rows.push({ index: idx, status: 'error', issues: [{ severity: 'error', message: '无法识别定额币种' }] });
+        return;
+      }
       const identity = quotaIdentity(item);
-      const match = resolveImportMatch(byIdentity.get(identity), choices[input?.rowId]);
+      const variants = byIdentity.get(identity) || [];
+      const match = resolveImportMatch(variants.filter(target => quotaMatchesQualifiers(target, item)), choices[input?.rowId]);
       if (match.status) {
         result[match.status === 'conflict' ? 'failed' : 'skipped']++;
         result.rows.push({ index: idx, ...match, issues: [{ severity: match.status === 'conflict' ? 'error' : 'warning', message: match.message }] });
@@ -190,7 +197,7 @@ export const quotaService = {
         return;
       }
       const obj = {
-        ...exist, name: item.name, specialty, id: exist?.id || uid(),
+        ...exist, name: item.name, specialty, currency, id: exist?.id || uid(),
         unit: item.unit || exist?.unit || '', category: (original && !original['分类'] ? '' : item.category) || exist?.category || categoryGuess(item.name),
         tags: item.tags ?? exist?.tags ?? [], useBreakdown: item.useBreakdown ?? exist?.useBreakdown ?? false,
         breakdown: normalizeQuotaBreakdown({ ...exist?.breakdown, ...item.breakdown }),
@@ -209,7 +216,7 @@ export const quotaService = {
       recordQuotaPrice(exist, obj, { kind: 'import', ...obj.lastImport, reason: item.priceNote || '' });
       result.rows.push({ index: idx, status: exist ? 'updated' : 'created', targetId: obj.id, alternatives: match.alternatives, changes: importFieldChanges(exist, obj) });
       if (exist) { Object.assign(exist, obj); result.updated++; }
-      else { items.push(obj); byIdentity.set(identity, [obj]); result.added++; }
+      else { items.push(obj); variants.push(obj); byIdentity.set(identity, variants); result.added++; }
       result.success++;
     });
     if (result.success) await repos.quotaRepo.replaceAll(items);
@@ -229,7 +236,7 @@ export function filterQuotaRows(rows, { keyword = '', category = '', specialty =
     if (priceStatus === 'priced' && it.priceStatus === 'missing') return false;
     if (priceStatus && priceStatus !== 'priced' && priceStatus !== it.priceStatus) return false;
     if (!kw) return true;
-    const blob = `${it.code || ''} ${it.specialty || ''} ${it.name} ${it.feature} ${(it.tags || []).join(' ')}`.toLowerCase();
+    const blob = [it.code, it.specialty, it.name, it.feature, it.applicableRegion, it.edition, it.currency, ...(it.tags || [])].join(' ').toLowerCase();
     return blob.includes(kw);
   });
 }

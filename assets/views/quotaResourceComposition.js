@@ -6,6 +6,9 @@ import { finiteAmount } from '../utils/costing.js?v=6.15';
 export const BREAKDOWN_KEYS = QUOTA_BREAKDOWN_KEYS;
 
 export function compositionPanelShell(quota = {}) {
+  if (quota.currency && quota.currency !== 'CNY') {
+    return `<p class="text-sm text-slate-600">材料和设备资源价格以 CNY 计价，当前定额使用 ${esc(quota.currency)}。</p>`;
+  }
   if (!quota.id) {
     return `<section class="rounded-lg border border-slate-200 bg-slate-50 p-4" aria-label="资源组成">
       <div class="font-semibold text-slate-900">材料 / 设备资源组成</div>

@@ -23,8 +23,8 @@ export function impactDetails(row, fields = [], choice = '', editable = true) {
   }
   if (row.quotaAction) notes.push(`定额${actionLabels[row.quotaAction]}，库内单价 ${row.oldPrice ?? '—'} → ${row.newPrice}`);
   if (row.basis) {
-    const price = row.basis.priceStatus === 'missing' ? '待补价' : fmtMoney(row.basis.price);
-    notes.push(`套用快照 ${[row.basis.feature, row.basis.unit, price].filter(Boolean).join(' · ')}`);
+    const price = row.basis.priceStatus === 'missing' ? '待补价' : fmtMoney(row.basis.price, row.basis.currency);
+    notes.push(`套用快照 ${[row.basis.applicableRegion, row.basis.edition, row.basis.feature, row.basis.unit, price].filter(Boolean).join(' · ')}`);
   }
   if (row.parentRowNumber) notes.push(`归属第 ${row.parentRowNumber} 行清单`);
   if (row.children) notes.push(`替换 ${row.oldRelations.length} 条套用关系${row.oldRelations.length ? '（' + row.oldRelations.map(r => r.name).join('、') + '）' : ''}，新关联 ${row.children.length} 条${row.children.length ? '（第 ' + row.children.join('、') + ' 行）' : ''}`);
@@ -32,7 +32,7 @@ export function impactDetails(row, fields = [], choice = '', editable = true) {
     const label = extraFields[change.field] || fields.find(field => field.key === change.field)?.label || change.field;
     notes.push(`${label}：${valueText(change.before) || '空'} → ${valueText(change.after) || '空'}`);
   }
-  const choices = editable && row.alternatives?.length ? `<label class="mt-1 block">匹配目标 <select class="max-w-full border bg-white p-1" onchange="window.__aiImport.chooseMatch(${arg(row.id)},this.value)"><option value="">选择记录</option>${row.alternatives.map(item => `<option value="${esc(item.id)}" ${choice === item.id ? 'selected' : ''}>${esc([item.code, item.name, item.feature, item.unit, item.price, item.id].filter(v => v != null && v !== '').join(' · '))}</option>`).join('')}<option value="skip" ${choice === 'skip' ? 'selected' : ''}>跳过此行</option></select></label>` : '';
+  const choices = editable && row.alternatives?.length ? `<label class="mt-1 block">匹配目标 <select class="max-w-full border bg-white p-1" onchange="window.__aiImport.chooseMatch(${arg(row.id)},this.value)"><option value="">选择记录</option>${row.alternatives.map(item => `<option value="${esc(item.id)}" ${choice === item.id ? 'selected' : ''}>${esc([item.code, item.name, item.applicableRegion, item.edition, item.feature, item.unit, item.price, item.currency, item.id].filter(v => v != null && v !== '').join(' · '))}</option>`).join('')}<option value="skip" ${choice === 'skip' ? 'selected' : ''}>跳过此行</option></select></label>` : '';
   return `<strong class="font-medium">${esc(actionLabels[row.status] || '待核对')}</strong>${notes.length ? `<div class="mt-1 text-slate-600">${notes.map(esc).join(' · ')}</div>` : ''}${choices}`;
 }
 

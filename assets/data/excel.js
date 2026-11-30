@@ -15,7 +15,7 @@ const HEADER_BOQ    = ['序号', '项目编码', '项目名称', '项目特征',
 const QUOTA_BREAKDOWN_HEADERS = ['人工', '材料', '设备', '机械', '管理费', '利润', '风险'];
 export const QUOTA_EXPORT_HEADERS = [
   '专业', '分类', '定额编码', '清单名称', '项目特征', '工作内容', '工程量计算规则', '单位', '综合单价',
-  '启用人材机拆分', ...QUOTA_BREAKDOWN_HEADERS, '关键词标签', '定额来源', '适用地区', '定额版本', '调价依据', '分项依据',
+  '启用人材机拆分', ...QUOTA_BREAKDOWN_HEADERS, '关键词标签', '定额来源', '适用地区', '定额版本', '调价依据', '分项依据', '币种',
 ];
 
 function firstValue(row, keys) {
@@ -382,7 +382,7 @@ export function rowToQuotaItem(row) {
     useBreakdown: row['启用人材机拆分'] == null || row['启用人材机拆分'] === '' ? undefined : ['是', 'true', '1', '启用'].includes(String(row['启用人材机拆分']).trim().toLowerCase()),
     breakdown,
     tags: row['关键词标签'] ? String(row['关键词标签']).split(/[,，]/).map(item => item.trim()).filter(Boolean) : undefined,
-    source: row['定额来源'], applicableRegion: row['适用地区'], edition: row['定额版本'],
+    source: row['定额来源'], applicableRegion: firstValue(row, ['适用地区','地区']), edition: firstValue(row, ['定额版本','定额版次','版次','版本']), currency: firstValue(row, ['币种','货币','货币代码']),
     priceNote: row['调价依据'], breakdownOrigin: row['分项依据'],
   };
 }
@@ -562,7 +562,7 @@ export function quotaExportRows(items = []) {
       item.specialty || '', item.category || '', item.code || '', item.name || '', item.feature || '', item.work || '', item.rule || '', item.unit || '', quotaStatus(item) === 'missing' ? '' : quotaPrice(item),
       item.useBreakdown ? '是' : '否',
       ...QUOTA_BREAKDOWN_HEADERS.map(key => Number(breakdown[key] || 0)),
-      (item.tags || []).join('，'), item.source || '', item.applicableRegion || '', item.edition || '', item.priceNote || '', item.breakdownOrigin || '',
+      (item.tags || []).join('，'), item.source || '', item.applicableRegion || '', item.edition || '', item.priceNote || '', item.breakdownOrigin || '', item.currency || 'CNY',
     ];
   });
 }

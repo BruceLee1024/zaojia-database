@@ -55,6 +55,7 @@ export const quotaResourceService = {
       if (!usage) throw new Error('定额资源用量不存在');
       const resource = await repos.resourceRepo.findById(usage.resourceId);
       if (!resource) throw new Error('材料或设备已失效，无法刷新快照');
+      assertResourceCurrency(await repos.quotaRepo.findById(usage.quotaItemId));
       const context = payloadPricingContext(usage);
       const currentPrice = selectUsableResourcePrice(resource, await repos.resourcePriceRepo.all(), context);
       if (!currentPrice) throw new Error('当前材料或设备没有可用价格');
@@ -72,6 +73,7 @@ export const quotaResourceService = {
     return transactRecords(async repos => {
       const quota = await repos.quotaRepo.findById(payload.quotaItemId);
       if (!quota) throw new Error('定额不存在');
+      assertResourceCurrency(quota);
       const resource = await repos.resourceRepo.findById(payload.resourceId);
       if (!resource) throw new Error('材料或设备不存在');
       assertResourceAvailableForNewUse(resource);
@@ -114,6 +116,7 @@ export const quotaResourceService = {
     return transactRecords(async repos => {
       const quota = await repos.quotaRepo.findById(quotaItemId);
       if (!quota) throw new Error('定额不存在');
+      assertResourceCurrency(quota);
       const usages = (await repos.quotaResourceUsageRepo.all()).filter(row => row.quotaItemId === quotaItemId);
       const composition = sumUsages(usages);
       if (baseBreakdown != null) validateBaseBreakdown(baseBreakdown);
@@ -127,6 +130,10 @@ export const quotaResourceService = {
     });
   },
 };
+
+function assertResourceCurrency(quota) {
+  if (quota?.currency && quota.currency !== 'CNY') throw new Error(`材料和设备价格以 CNY 计价，当前定额使用 ${quota.currency}`);
+}
 
 function sumUsages(usages) {
   const material = roundCost(usages.filter(item => item.resourceType === 'material').reduce((sum, item) => sum + Number(item.calculatedCost || 0), 0));

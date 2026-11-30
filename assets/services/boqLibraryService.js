@@ -58,7 +58,7 @@ export const boqLibraryService = {
       const relationIds = quotaRelations.map(relation => relation.quotaItemId).filter(Boolean);
       const quotaItemIds = relationIds.length ? [...new Set(relationIds)] : (item.quotaItemIds || []);
       const composition = calculateQuotaRelations(quotaRelations, item.defaultQty);
-      return { ...item, quotaItemIds, quotaRelations, quotaCount: quotaRelations.length || quotaItemIds.length, referencePriceStatus: composition.priceStatus, referenceUnitPrice: composition.unitPrice, referenceBreakdown: composition.breakdown };
+      return { ...item, quotaItemIds, quotaRelations, quotaCount: quotaRelations.length || quotaItemIds.length, referenceCurrency: composition.currency, referencePriceStatus: composition.priceStatus, referenceUnitPrice: composition.unitPrice, referenceBreakdown: composition.breakdown };
     }).filter(item => {
       if (major && item.major !== major) return false;
       if (code && !clean(item.code).includes(code)) return false;
@@ -73,7 +73,7 @@ export const boqLibraryService = {
     if (!item) return null;
     const quotaRelations = await boqQuotaRelationService.libraryRelations(id);
     const composition = calculateQuotaRelations(quotaRelations, item.defaultQty);
-    return { ...item, quotaRelations, quotaItemIds: [...new Set(quotaRelations.map(row => row.quotaItemId).filter(Boolean))], quotaCount: quotaRelations.length, referencePriceStatus: composition.priceStatus, referenceUnitPrice: composition.unitPrice, referenceBreakdown: composition.breakdown };
+    return { ...item, quotaRelations, quotaItemIds: [...new Set(quotaRelations.map(row => row.quotaItemId).filter(Boolean))], quotaCount: quotaRelations.length, referenceCurrency: composition.currency, referencePriceStatus: composition.priceStatus, referenceUnitPrice: composition.unitPrice, referenceBreakdown: composition.breakdown };
   },
   async options(field) {
     return [...new Set((await boqLibraryRepo.all()).map(item => clean(item[field])).filter(Boolean))].sort();
@@ -87,7 +87,7 @@ export const boqLibraryService = {
       if (!item.name || !item.unit) throw new Error('请填写清单名称和单位');
       const duplicate = findDuplicateLibraryItem(all, item, item.id);
       if (duplicate) throw new Error(`已存在相同清单：${duplicate.code || duplicate.name}`);
-      for (const field of ['quotaRelations','quotaCount','referenceUnitPrice','referencePriceStatus','referenceBreakdown']) delete item[field];
+      for (const field of ['quotaRelations','quotaCount','referenceUnitPrice','referencePriceStatus','referenceCurrency','referenceBreakdown']) delete item[field];
       if (old) {
         for (const field of ['createdAt', 'referenceCount', 'lastReferencedAt', 'lastReferencedProjectName']) item[field] = old[field];
       }

@@ -73,10 +73,11 @@ export function calculateQuotaRelations(relations = [], boqQty = 0) {
     QUOTA_BREAKDOWN_KEYS.forEach(key => { sum[key] = Number(sum[key] || 0) + Number(row.contributionBreakdown?.[key] || 0); });
     return sum;
   }, {}));
-  const calculable = rows.length > 0 && rows.every(row => row.quantityStatus !== 'needs_review' && (row.quantityBasis !== 'total' || parentQty > 0));
+  const currencies = new Set(rows.map(row => row.quotaSnapshot?.currency || 'CNY'));
+  const calculable = currencies.size === 1 && rows.every(row => row.quantityStatus !== 'needs_review' && (row.quantityBasis !== 'total' || parentQty > 0));
   const unitPrice = calculable ? roundMoney(rawUnitPrice) : 0;
   const priced = calculable && rows.every(row => quotaStatus(row.quotaSnapshot) !== 'missing');
-  return { rows, unitPrice, priceStatus: quotaPriceStatus(unitPrice, priced), amount: rows.reduce((sum, row) => sum + row.amount, 0), breakdown, calculable };
+  return { rows, currency: currencies.size === 1 ? [...currencies][0] : '', unitPrice, priceStatus: quotaPriceStatus(unitPrice, priced), amount: rows.reduce((sum, row) => sum + row.amount, 0), breakdown, calculable };
 }
 
 export function defaultQuotaLink(item, quota, quotaItemId = quota?.id) {

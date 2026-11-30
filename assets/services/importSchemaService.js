@@ -3,6 +3,11 @@ import { QUOTA_COST_FIELDS } from '../utils/quotaBreakdown.js?v=6.15';
 
 const COMMON_NAME = ['项目名称', '清单名称', '工程名称', '名称', '项目内容', '工作内容描述'];
 const COMMON_UNIT = ['计量单位', '单位', '计量'];
+const quotaEditionFields = () => [
+  field('applicableRegion', '适用地区', ['适用地区','地区'], 'text'),
+  field('edition', '定额版本', ['定额版本','定额版次','版次','版本'], 'text'),
+  field('currency', '币种', ['币种','货币','货币代码'], 'text'),
+];
 
 const SCHEMAS = {
   boq_quota_bundle: schema('boq_quota_bundle', '清单及定额组合', [
@@ -17,6 +22,7 @@ const SCHEMAS = {
     field('amount', '合价', ['合价', '金额', '总价'], 'money'),
     ...quotaCostFields(), field('unitBase', '计价基数', ['计价基数', '单位基数'], 'number'),
     field('specialty', '专业', ['适用专业','专业'], 'text'),
+    ...quotaEditionFields(),
     field('taxRate', '税率', ['税率', '税率(%)'], 'percent'),
     field('note', '备注', ['备注', '说明'], 'text'),
   ]),
@@ -60,8 +66,8 @@ const SCHEMAS = {
     field('useBreakdown', '启用人材机拆分', ['启用人材机拆分','启用拆分'], 'text'),
     ...quotaCostFields(),
     field('tags', '关键词标签', ['关键词标签','关键词','标签'], 'text'),
-    field('source', '定额来源', ['定额来源','依据文件'], 'text'), field('applicableRegion', '适用地区', ['适用地区','地区'], 'text'),
-    field('edition', '定额版本', ['定额版本','定额版次','版次'], 'text'), field('priceNote', '调价依据', ['调价依据'], 'text'),
+    field('source', '定额来源', ['定额来源','依据文件'], 'text'), ...quotaEditionFields(),
+    field('priceNote', '调价依据', ['调价依据'], 'text'),
     field('breakdownOrigin', '分项依据', ['分项依据'], 'text'),
   ]),
   material: resourceSchema('material', '材料'),

@@ -13,7 +13,7 @@ import { calculateAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
 import { QUOTA_COST_FIELDS } from '../utils/quotaBreakdown.js?v=6.15';
 import { parseQuotaUnit } from '../utils/quotaPricing.js?v=6.15';
 
-import { quotaIdentity, libraryIdentity } from './importIdentity.js?v=6.15';
+import { indexIdentities, quotaIdentity, quotaFileIdentity, quotaMatchesQualifiers, quotaImportCurrency, libraryIdentity } from './importIdentity.js?v=6.15';
 
 export function analyzeImport(regions = [], {
   targetType = 'project_boq', mappings = {}, fixedValues = {}, amountRule = 'calculated', selectedRegionIds = null,
@@ -291,7 +291,25 @@ export async function planImport(input, options = {}) {
 
 function blockDuplicateImportRows(rows, targetType) {
   const firstByIdentity = new Map();
+  const quotas = rows.filter(row => row.importable && (targetType === 'quota' || (targetType === 'boq_quota_bundle' && row.data.rowKind === 'quota')));
+  const quotaGroups = indexIdentities(quotas, row => quotaIdentity(row.data));
   let duplicates = 0;
+  for (const group of quotaGroups.values()) {
+    if (group.length === 1) continue;
+    const variants = new Map(group.map(row => [quotaFileIdentity(row.data), row]));
+    if (variants.size === 1) continue;
+    const candidates = [...variants];
+    for (const row of group) {
+      const key = quotaFileIdentity(row.data);
+      if (row.data.code && row.data.applicableRegion && row.data.edition) continue;
+      const other = candidates.find(([otherKey, candidate]) => key !== otherKey && quotaMatchesQualifiers(candidate.data, row.data));
+      if (!other) continue;
+      row.issues.push({ code: 'ambiguous_quota_in_file', severity: 'error', rowId: row.id, sheetName: row.sheetName, sourceRowNumber: row.sourceRowNumber,
+        message: `与 ${other[1].sheetName} 第 ${other[1].sourceRowNumber} 行可能是同一定额，请补全编码、地区或版本` });
+      row.importable = false;
+      duplicates++;
+    }
+  }
   rows.forEach(row => {
     if (!row.importable) return;
     const identity = importIdentity(row.data, targetType);
@@ -314,7 +332,7 @@ function blockDuplicateImportRows(rows, targetType) {
 }
 
 function importIdentity(data = {}, targetType = '') {
-  if (targetType === 'quota') return quotaIdentity(data);
+  if (targetType === 'quota') return quotaFileIdentity(data);
   if (targetType === 'boq_library' || (targetType === 'boq_quota_bundle' && data.rowKind === 'boq')) return libraryIdentity(data);
   return '';
 }
@@ -348,6 +366,10 @@ function normalizeTargetRow(values, targetType, amountRule, context = {}) {
       if (context.provided[key]) breakdown[label] = values[key];
     }
     values = { ...values, breakdown };
+    if (context.provided.currency) {
+      values.currency = quotaImportCurrency(values.currency);
+      if (!values.currency) values.invalidCurrency = true;
+    }
     const parsed = parseQuotaUnit(values.unit);
     if (values.unitBase > 0 && parsed.unitBase === 1 && values.unitBase !== 1) values.unit = String(values.unitBase) + parsed.normalizedUnit;
     const conflictingBase = parsed.unitBase !== 1 && parsed.unitBase !== values.unitBase;
@@ -358,7 +380,8 @@ function normalizeTargetRow(values, targetType, amountRule, context = {}) {
     return {
       ...values, layer: values.layer || '', rowKind: normalizeBundleLayer(values.layer), qty: Number(values.qty || 0),
       unitPrice: Number(values.unitPrice || 0), amount: Number(values.amount || 0),
-      qtyProvided: Boolean(context.provided?.qty), unitPriceProvided: Boolean(context.provided?.unitPrice), invalidUnitPrice: context.provided?.unitPrice && values.unitPrice === null,
+      qtyProvided: Boolean(context.provided?.qty), invalidQty: context.provided?.qty && values.qty === null,
+      unitPriceProvided: Boolean(context.provided?.unitPrice), invalidUnitPrice: context.provided?.unitPrice && values.unitPrice === null,
     };
   }
   if (targetType === 'project_boq') {
@@ -403,6 +426,8 @@ function normalizeTargetRow(values, targetType, amountRule, context = {}) {
 
 function validateTargetRow(row, requiredFields, { targetType, regionKind }) {
   const issues = [];
+  if (row.invalidCurrency) issues.push({ code: 'invalid_currency', severity: 'error', message: '无法识别定额币种，请填写支持的货币代码' });
+  if (row.invalidQty) issues.push({ code: 'invalid_quota_qty', severity: 'error', message: '套用工程量不是有效数字，请核对原表' });
   if (row.invalidUnitBase) issues.push({ code: 'unit_base', severity: 'error', message: '请核对计价基数和单位' });
   if (row.invalidPrice || row.invalidBreakdown || (targetType === 'boq_quota_bundle' && row.unitPriceProvided && row.invalidUnitPrice)) issues.push({ code: 'invalid_price', severity: 'error', message: '单价或分项金额不是有效数字' });
   requiredFields.forEach(field => {

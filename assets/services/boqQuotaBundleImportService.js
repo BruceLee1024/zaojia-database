@@ -7,7 +7,7 @@ import { finiteAmount, quotaPriceStatus } from '../utils/costing.js?v=6.15';
 import { normalizeLibraryItem } from './boqLibraryService.js?v=6.15&build=20261127r1';
 import { normalizeQuotaRelation, parseQuotaUnit, quotaSnapshot } from './boqQuotaRelationService.js?v=6.15';
 
-import { quotaIdentity, libraryIdentity, resolveImportMatch, importFieldChanges } from './importIdentity.js?v=6.15';
+import { quotaIdentity, quotaMatchesQualifiers, quotaImportCurrency, libraryIdentity, resolveImportMatch, importFieldChanges } from './importIdentity.js?v=6.15';
 
 export function normalizeBundleLayer(value = '') {
   const text = String(value || '').replace(/[\s　]/g, '').toLowerCase();
@@ -94,7 +94,9 @@ export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表�
         changes, alternatives: parent.alternatives, oldRelations: replacedRelations.map(item => ({ id: item.id, name: item.quotaSnapshot?.name || item.quotaItemId, quantity: item.quantityValue })),
         children: group.children.map(child => child.sourceRowNumber) });
       const nextRelations = group.children.map((child, index) => {
-        let quota = children[index].existing || bundleQuotaMatches(quotas, child)[0];
+        const match = children[index].existing ? children[index] : resolveImportMatch(bundleQuotaMatches(quotas, child), choices[child.id]);
+        if (match.status) throw new Error(`第 ${child.sourceRowNumber} 行同时匹配多条定额，请补全编码、地区或版本`);
+        let quota = match.existing;
         const sourceNameAndRow = { sourceName, batchId, sheetName: child.sheetName || '', rowNumber: child.sourceRowNumber || 0 };
         const oldPrice = quota ? quotaPrice(quota) : null;
         const provided = child.unitPriceProvided ?? (finiteAmount(child.unitPrice) !== null);
@@ -106,12 +108,14 @@ export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表�
         const quotaAction = !quota ? 'created' : updateQuotaPrices ? 'updated' : 'reused';
         let changes = [];
         const sameCodeVariant = !quota && child.code && quotas.some(q => sameCode(q.code, child.code));
-        if (sameCodeVariant) result.warnings.push(`${child.code} 的规格或计价单位不同，将单独建项（第 ${child.sourceRowNumber} 行）。`);
+        if (sameCodeVariant) result.warnings.push(`${child.code} 的定额依据、规格或计价单位不同，将单独建项（第 ${child.sourceRowNumber} 行）。`);
         if (!quota || updateQuotaPrices) {
           const old = quota;
           quota = { ...old, id: old?.id || uid(), name: child.name, code: child.code || old?.code || '',
             category: old?.category || categoryGuess(child.name), specialty: child.specialty || old?.specialty || '',
             feature: child.feature || old?.feature || '', unit: child.unit, ...parseQuotaUnit(child.unit),
+            applicableRegion: child.applicableRegion || old?.applicableRegion || '', edition: child.edition || old?.edition || '',
+            currency: quotaImportCurrency(child.currency),
             priceTotal: price, priceStatus: status, priceMissing: status === 'missing', breakdown,
             useBreakdown: old?.useBreakdown ?? Object.keys(sourceParts).length > 0, tags: old?.tags || [],
             lastImport: sourceNameAndRow, updatedAt: new Date().toISOString() };
@@ -135,8 +139,8 @@ export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表�
           source: { ...sourceNameAndRow, parentRowNumber: raw.sourceRowNumber || 0, relationMethod: 'explicit_level', confidence: 'high' },
         }, { ownerId: library.id, order: index });
         result.rows.push({ index: rowIndex.get(child), status: 'created', alternatives: children[index].alternatives, quotaAction, oldPrice, newPrice: quota.priceTotal,
-          changes, basis: { unit: snapshot.unit, feature: snapshot.feature, price, priceStatus: status, breakdown },
-          issues: sameCodeVariant ? [{ severity: 'warning', message: '同编码的定额规格或计价单位不同，本行单独建项' }] : [],
+          changes, basis: { unit: snapshot.unit, feature: snapshot.feature, applicableRegion: snapshot.applicableRegion, edition: snapshot.edition, currency: snapshot.currency, price, priceStatus: status, breakdown },
+          issues: sameCodeVariant ? [{ severity: 'warning', message: '同编码的定额依据、规格或计价单位不同，本行单独建项' }] : [],
           targetType: 'quota', targetId: quota.id, relationId: relation.id, parentRowNumber: raw.sourceRowNumber });
         return relation;
       });
@@ -162,7 +166,7 @@ export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表�
 
 function bundleQuotaMatches(quotas, child) {
   return quotas.filter(item => {
-    if (child.code && !sameCode(item.code, child.code)) return false;
+    if (!quotaMatchesQualifiers(item, child)) return false;
     const source = { ...child, specialty: child.specialty || item.specialty,
       feature: child.feature || (child.code ? item.feature : '') };
     return quotaIdentity(item) === quotaIdentity(source);

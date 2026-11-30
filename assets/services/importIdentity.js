@@ -1,5 +1,6 @@
 import { parseQuotaUnit, unitKey } from '../utils/quotaPricing.js?v=6.15';
 import { normalizeSpecialty } from '../utils/specialty.js?v=6.15';
+import { CURRENCY_OPTIONS, normalizeCurrency } from '../utils/currency.js?v=6.15';
 
 const part = value => String(value ?? '').trim().normalize('NFKC').replace(/\s+/g, ' ').toLowerCase();
 
@@ -7,6 +8,23 @@ export function quotaIdentity(item) {
   const unit = parseQuotaUnit(part(item.unit));
   return JSON.stringify([part(normalizeSpecialty(item.specialty)), part(item.name), part(item.feature),
     unitKey(unit.normalizedUnit), unit.unitBase]);
+}
+
+const quotaQualifiers = ['code', 'applicableRegion', 'edition'];
+
+export function quotaImportCurrency(value) {
+  const text = part(value);
+  if (!text || ['rmb', '元'].includes(text)) return 'CNY';
+  return normalizeCurrency(text, '') || CURRENCY_OPTIONS.find(item => item.label === text)?.code || '';
+}
+
+export function quotaFileIdentity(item) {
+  return JSON.stringify([quotaIdentity(item), ...quotaQualifiers.map(key => part(item[key])), quotaImportCurrency(item.currency)]);
+}
+
+export function quotaMatchesQualifiers(target, source) {
+  return quotaImportCurrency(target.currency) === quotaImportCurrency(source.currency)
+    && quotaQualifiers.every(key => !part(source[key]) || part(source[key]) === part(target[key]));
 }
 
 export function libraryIdentity(item) {
@@ -27,8 +45,8 @@ export function indexIdentities(items, identity) {
 export function resolveImportMatch(matches = [], choice) {
   if (matches.length < 2) return { existing: matches[0] };
   const existing = matches.find(item => item.id === choice);
-  const alternatives = matches.map(({ id, code, name, feature, unit, priceTotal, defaultQty }) =>
-    ({ id, code, name, feature, unit, price: priceTotal ?? defaultQty }));
+  const alternatives = matches.map(({ id, code, name, feature, unit, priceTotal, defaultQty, applicableRegion, edition, currency }) =>
+    ({ id, code, name, feature, unit, price: priceTotal ?? defaultQty, applicableRegion, edition, currency }));
   if (existing) return { existing, alternatives };
   if (choice === 'skip') return { status: 'skipped', alternatives, message: '已选择跳过同身份记录' };
   return { status: 'conflict', alternatives, message: '库中有多条同身份记录，请选择目标或跳过' };

@@ -36,7 +36,7 @@ export function quotaTracePanel(item) {
   });
   function quoteLine(line) {
     const snapshots = (line.snapshots || []).map(snapshot => {
-      const basis = [snapshot.edition, snapshot.lastImport?.sourceName].filter(Boolean).map(esc).join(' · ');
+      const basis = [snapshot.applicableRegion, snapshot.edition, snapshot.lastImport?.sourceName].filter(Boolean).map(esc).join(' · ');
       return `定额快照 ${moneyPerUnit(snapshot.priceTotal, snapshot.unit, snapshot.priceStatus, snapshot.currency)}${basis ? ' · ' + basis : ''}`;
     });
     return [`清单单价 ${moneyPerUnit(line.unitPrice, line.unit, line.status, line.currency)}`, ...snapshots].join(' · ');
