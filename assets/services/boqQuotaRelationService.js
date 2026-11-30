@@ -1,13 +1,12 @@
 import {
   boqLibraryQuotaRelationRepo,
-  boqLibraryRepo,
   projectBoqQuotaRelationRepo,
-  quotaRepo,
 } from '../data/repository.js?v=6.15';
+import { transactRecords } from '../data/importRepository.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
 import { quotaPriceStatus, roundMoney } from '../utils/costing.js?v=6.15';
 import { normalizeQuotaBreakdown, QUOTA_BREAKDOWN_KEYS } from '../utils/quotaBreakdown.js?v=6.15';
-import { parseQuotaUnit, quotaPrice, quotaStatus } from '../utils/quotaPricing.js?v=6.15';
+import { parseQuotaUnit, quotaPrice, quotaStatus, quotaUnitsPerLineUnit } from '../utils/quotaPricing.js?v=6.15';
 export { parseQuotaUnit } from '../utils/quotaPricing.js?v=6.15';
 
 const now = () => new Date().toISOString();
@@ -58,14 +57,14 @@ export function calculateQuotaRelations(relations = [], boqQty = 0) {
   const parentQty = Number(boqQty) || 0;
   const rows = [...relations].sort((a, b) => Number(a.sortOrder || 0) - Number(b.sortOrder || 0)).map(relation => {
     const price = Number(relation.quotaSnapshot?.priceTotal ?? relation.sourceUnitPrice ?? 0) || 0;
-    const factor = Number(relation.adjustmentFactor ?? 1) || 1;
+    const factor = Number(relation.adjustmentFactor ?? 1);
     const value = Number(relation.quantityValue) || 0;
     const totalQty = relation.quantityBasis === 'total' ? value : parentQty * value;
     const amount = roundMoney(totalQty * price * factor);
-    const contributionUnitPrice = parentQty ? amount / parentQty : 0;
+    const contributionUnitPrice = parentQty ? amount / parentQty : relation.quantityBasis === 'per_unit' ? value * price * factor : 0;
     const contributionBreakdown = Object.fromEntries(QUOTA_BREAKDOWN_KEYS.map(key => [
       key,
-      parentQty ? (Number(relation.quotaSnapshot?.breakdown?.[key] || 0) * totalQty * factor) / parentQty : 0,
+      Number(relation.quotaSnapshot?.breakdown?.[key] || 0) * factor * (relation.quantityBasis === 'total' ? (parentQty ? value / parentQty : 0) : value),
     ]));
     return { ...relation, totalQty, effectivePrice: price, amount, contributionUnitPrice, contributionBreakdown };
   });
@@ -74,35 +73,82 @@ export function calculateQuotaRelations(relations = [], boqQty = 0) {
     QUOTA_BREAKDOWN_KEYS.forEach(key => { sum[key] = Number(sum[key] || 0) + Number(row.contributionBreakdown?.[key] || 0); });
     return sum;
   }, {}));
-  const unitPrice = parentQty ? roundMoney(rawUnitPrice) : 0;
-  const priced = parentQty > 0 && rows.length > 0 && rows.every(row => quotaStatus(row.quotaSnapshot) !== 'missing');
-  return { rows, unitPrice, priceStatus: quotaPriceStatus(unitPrice, priced), amount: rows.reduce((sum, row) => sum + row.amount, 0), breakdown, calculable: parentQty > 0 };
+  const calculable = rows.length > 0 && rows.every(row => row.quantityStatus !== 'needs_review' && (row.quantityBasis !== 'total' || parentQty > 0));
+  const unitPrice = calculable ? roundMoney(rawUnitPrice) : 0;
+  const priced = calculable && rows.every(row => quotaStatus(row.quotaSnapshot) !== 'missing');
+  return { rows, unitPrice, priceStatus: quotaPriceStatus(unitPrice, priced), amount: rows.reduce((sum, row) => sum + row.amount, 0), breakdown, calculable };
+}
+
+export function defaultQuotaLink(item, quota, quotaItemId = quota?.id) {
+  const ratio = quota ? quotaUnitsPerLineUnit(item.unit, quota.unit) : null;
+  return {
+    quotaItemId, quotaSnapshot: quotaSnapshot(quota || { id: quotaItemId }),
+    quantityBasis: 'per_unit', quantityValue: ratio ?? 0, quantityOrigin: 'unit',
+    quantityStatus: ratio === null ? 'needs_review' : 'confirmed', referenceStatus: quota ? 'active' : 'missing',
+  };
+}
+
+export function libraryQuotaLinks(item, stored, quotasById) {
+  if (stored.length) return stored.map(row => {
+    // Older editors supplied one even when the two units were different. The
+    // stored value might also be intentional, so ask before using it again.
+    const unknownOne = !row.quantityOrigin && !row.source?.relationMethod && row.quantityBasis === 'per_unit'
+      && Number(row.quantityValue) === 1 && quotaUnitsPerLineUnit(item.unit, row.quotaSnapshot?.unit) !== 1;
+    return unknownOne ? { ...row, quantityStatus: 'needs_review' } : row;
+  }).sort((a, b) => Number(a.sortOrder || 0) - Number(b.sortOrder || 0));
+  const ids = item.quotaItemIds || [];
+  return ids.map((id, order) => {
+    const link = defaultQuotaLink(item, quotasById.get(id), id);
+    if (ids.length > 1) link.quantityStatus = 'needs_review';
+    return normalizeQuotaRelation(link, { ownerId: item.id, order });
+  });
+}
+
+// Materialize legacy ID-only links on use, in the same transaction as their owner.
+export async function loadLibraryLinks(repos, item) {
+  const all = await repos.boqLibraryQuotaRelationRepo.all();
+  const stored = all.filter(row => row.boqLibraryItemId === item.id);
+  if (stored.length || !item.quotaItemIds?.length) return libraryQuotaLinks(item, stored);
+  const quotas = new Map((await repos.quotaRepo.all()).map(row => [row.id, row]));
+  const links = libraryQuotaLinks(item, [], quotas);
+  await repos.boqLibraryQuotaRelationRepo.replaceAll([...all, ...links]);
+  return links;
+}
+
+export async function storeLibraryLinks(repos, item, links) {
+  const all = await repos.boqLibraryQuotaRelationRepo.all();
+  const normalized = links.map((link, order) => normalizeQuotaRelation({ ...link, boqLibraryItemId: item.id, sortOrder: order }, { ownerId: item.id, order }));
+  item.quotaItemIds = [...new Set(normalized.map(link => link.quotaItemId).filter(Boolean))];
+  await repos.boqLibraryQuotaRelationRepo.replaceAll([...all.filter(link => link.boqLibraryItemId !== item.id), ...normalized]);
+  return normalized;
+}
+
+export async function storeProjectLinks(repos, templates, projectId, lineId) {
+  const all = await repos.projectBoqQuotaRelationRepo.all();
+  const copies = templates.map((link, order) => normalizeQuotaRelation({
+    ...link, id: '', boqLibraryItemId: undefined, sourceLibraryRelationId: link.id, projectId, projectBoqLineId: lineId,
+  }, { scope: 'project', ownerId: lineId, projectId, order }));
+  await repos.projectBoqQuotaRelationRepo.replaceAll([...all.filter(row => row.projectBoqLineId !== lineId), ...copies]);
+  return copies;
 }
 
 export const boqQuotaRelationService = {
-  async libraryRelations(boqLibraryItemId, { migrateLegacy = true } = {}) {
-    let relations = await boqLibraryQuotaRelationRepo.byBoqLibraryItem(boqLibraryItemId);
-    if (!relations.length && migrateLegacy) {
-      const item = await boqLibraryRepo.findById(boqLibraryItemId);
-      const ids = item?.quotaItemIds || [];
-      if (ids.length) {
-        const quotas = await quotaRepo.all();
-        relations = ids.map((quotaItemId, index) => {
-          const quota = quotas.find(row => row.id === quotaItemId) || { id: quotaItemId };
-          return normalizeQuotaRelation({ quotaItemId, quotaSnapshot: quotaSnapshot(quota), quantityStatus: ids.length > 1 ? 'needs_review' : 'confirmed' }, { ownerId: boqLibraryItemId, order: index });
-        });
-        await boqLibraryQuotaRelationRepo.replaceAll([...(await boqLibraryQuotaRelationRepo.all()), ...relations]);
-      }
-    }
-    return relations.sort((a, b) => Number(a.sortOrder || 0) - Number(b.sortOrder || 0));
+  async libraryRelations(id, { migrateLegacy = true } = {}) {
+    if (!migrateLegacy) return (await boqLibraryQuotaRelationRepo.byBoqLibraryItem(id)).sort((a,b) => a.sortOrder - b.sortOrder);
+    return transactRecords(async repos => {
+      const item = await repos.boqLibraryRepo.findById(id);
+      return item ? loadLibraryLinks(repos, item) : [];
+    });
   },
 
-  async replaceLibraryRelations(boqLibraryItemId, inputs = []) {
-    const current = await boqLibraryQuotaRelationRepo.all();
-    const normalized = inputs.map((item, index) => normalizeQuotaRelation(item, { ownerId: boqLibraryItemId, order: index }));
-    await boqLibraryQuotaRelationRepo.replaceAll([...current.filter(item => item.boqLibraryItemId !== boqLibraryItemId), ...normalized]);
-    await boqLibraryRepo.update(boqLibraryItemId, { quotaItemIds: [...new Set(normalized.map(item => item.quotaItemId).filter(Boolean))], updatedAt: now() });
-    return normalized;
+  async replaceLibraryRelations(id, links) {
+    return transactRecords(async repos => {
+      const item = await repos.boqLibraryRepo.findById(id);
+      if (!item) throw new Error('清单库条目不存在');
+      const normalized = await storeLibraryLinks(repos, item, links);
+      await repos.boqLibraryRepo.update(id, { quotaItemIds: item.quotaItemIds, updatedAt: now() });
+      return normalized;
+    });
   },
 
   async projectRelations(projectBoqLineId) {
@@ -110,13 +156,11 @@ export const boqQuotaRelationService = {
   },
 
   async copyLibraryToProject(boqLibraryItemId, projectId, projectBoqLineId) {
-    const templates = await this.libraryRelations(boqLibraryItemId);
-    const all = await projectBoqQuotaRelationRepo.all();
-    const copies = templates.map((item, index) => normalizeQuotaRelation({
-      ...item, id: '', sourceLibraryRelationId: item.id, boqLibraryItemId: undefined,
-    }, { scope: 'project', ownerId: projectBoqLineId, projectId, order: index }));
-    await projectBoqQuotaRelationRepo.replaceAll([...all.filter(item => item.projectBoqLineId !== projectBoqLineId), ...copies]);
-    return copies;
+    return transactRecords(async repos => {
+      const item = await repos.boqLibraryRepo.findById(boqLibraryItemId);
+      if (!item) throw new Error('清单库条目不存在');
+      return storeProjectLinks(repos, await loadLibraryLinks(repos, item), projectId, projectBoqLineId);
+    });
   },
 };
 

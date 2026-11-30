@@ -52,10 +52,50 @@ export async function testBoqQuotaRelations() {
     assert.equal(projectLine.unitPrice, 20.76);
     assert.equal(projectLine.pricingMode, 'composition');
     assert.equal((await projectBoqQuotaRelationRepo.byBoqLine(projectLine.id)).length, 2);
+    await testLegacyUnitsAndCopies();
   } finally {
     globalThis.localStorage = originalStorage;
     globalThis.window = originalWindow;
   }
+}
+
+async function testLegacyUnitsAndCopies() {
+  await reset();
+  const quota = { id: 'scale', name: '池壁卷材', unit: '100m²', priceTotal: 1200 };
+  await quotaRepo.replaceAll([quota]);
+  await projectRepo.replaceAll([{ id: 'p', name: '水厂' }, { id: 'closed', name: '历史项目', status: 'archived' }]);
+  await boqLibraryRepo.replaceAll([{ id: 'old', name: '池壁', unit: 'm²', defaultQty: 200, quotaItemIds: [quota.id] }]);
+  const [listed] = await boqLibraryService.list();
+  assert.equal(listed.referenceUnitPrice, 12);
+  const applied = await boqLibraryService.applyToProject('old', 'p');
+  assert.deepEqual([applied.unitPrice, applied.amount], [12, 2400]);
+  const source = await boqLibraryService.save({ name: '分层铺设', unit: 'm²', defaultQty: 200,
+    quotaRelations: [
+      { quotaItemId: quota.id, quotaSnapshot: quota, quantityBasis: 'per_unit', quantityValue: .01 },
+      { quotaItemId: quota.id, quotaSnapshot: { ...quota, priceTotal: 600 }, quantityBasis: 'total', quantityValue: 2 },
+    ] });
+  const copy = await boqLibraryService.copy(source.id);
+  const { quotaRelations } = await boqLibraryService.get(copy.id);
+  assert.deepEqual(quotaRelations.map(r => [r.quantityBasis, r.quantityValue, r.quotaSnapshot.priceTotal]), [['per_unit', .01, 1200], ['total', 2, 600]]);
+  const originals = await boqLibraryQuotaRelationRepo.byBoqLibraryItem(source.id);
+  assert.ok(quotaRelations.every(row => !originals.some(old => old.id === row.id)));
+  await assert.rejects(boqLibraryService.applyToProject(copy.id, 'closed'), /只读|已收录/);
+  const twice = await Promise.all([boqLibraryService.applyToProject(copy.id, 'p'), boqLibraryService.applyToProject(copy.id, 'p')]);
+  assert.deepEqual(twice.map(row => row.amount), [3600, 3600]);
+  assert.equal((await boqLibraryRepo.findById(copy.id)).referenceCount, 2);
+  assert.equal((await projectRepo.findById('p')).totalCost, 9600);
+  assert.equal((await boqRepo.byProject('closed')).length, 0);
+  const unknown = await boqLibraryService.save({ name: '钢构', unit: 't', defaultQty: 2, quotaItemIds: [quota.id] });
+  await assert.rejects(boqLibraryService.applyToProject(unknown.id, 'p'), /用量/);
+  const [needsReview] = (await boqLibraryService.get(unknown.id)).quotaRelations;
+  await boqLibraryService.save({ ...unknown, quotaRelations: [{ ...needsReview, quantityValue: 0.5, quantityStatus: 'confirmed', quantityOrigin: 'manual' }] });
+  assert.equal((await boqLibraryService.applyToProject(unknown.id, 'p')).amount, 1200);
+  const legacyLink = { ...originals[0], quantityValue: 1, quantityOrigin: undefined };
+  await boqLibraryQuotaRelationRepo.upsert(legacyLink);
+  await assert.rejects(boqLibraryService.applyToProject(source.id, 'p'), /用量待确认/);
+  assert.equal(calculateQuotaRelations([{ ...originals[0], adjustmentFactor: 0 }], 200).amount, 0);
+  await boqLibraryService.save({ id: copy.id, defaultQty: 0 });
+  await assert.rejects(boqLibraryService.applyToProject(copy.id, 'p'), /工程量/);
 }
 
 function screenshotRows() {

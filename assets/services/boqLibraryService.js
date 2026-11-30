@@ -1,10 +1,12 @@
 // 独立清单库：标准清单条目维护与套用到项目
-import { boqLibraryQuotaRelationRepo, boqLibraryRepo, boqRepo, projectBoqQuotaRelationRepo, projectRepo, quotaRepo } from '../data/repository.js?v=6.15';
+import { boqLibraryQuotaRelationRepo, boqLibraryRepo, quotaRepo } from '../data/repository.js?v=6.15';
 import { parseExcel, rowToBoqLibraryItem } from '../data/excel.js?v=6.15&build=20261127r1';
-import { calculateAmount } from '../utils/costing.js?v=6.15';
+import { calculateAmount, finiteAmount } from '../utils/costing.js?v=6.15';
+import { transactRecords } from '../data/importRepository.js?v=6.15';
+import { assertProjectEditable } from './projectLockService.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
 import { groupForLine, recomputeProjectCost } from './boqService.js?v=6.15';
-import { boqQuotaRelationService, calculateQuotaRelations, normalizeQuotaRelation, quotaSnapshot } from './boqQuotaRelationService.js?v=6.15';
+import { boqQuotaRelationService, calculateQuotaRelations, normalizeQuotaRelation, defaultQuotaLink, libraryQuotaLinks, loadLibraryLinks, storeLibraryLinks, storeProjectLinks } from './boqQuotaRelationService.js?v=6.15';
 import { normalizeCurrency } from '../utils/currency.js?v=6.15';
 
 import { indexIdentities, libraryIdentity, resolveImportMatch, importFieldChanges } from './importIdentity.js?v=6.15';
@@ -49,12 +51,14 @@ export const boqLibraryService = {
       rows.push(relation);
       relationMap.set(relation.boqLibraryItemId, rows);
     });
+    const needsQuotas = libraryItems.some(item => item.quotaItemIds?.length && !relationMap.has(item.id));
+    const quotasById = new Map((needsQuotas ? await quotaRepo.all() : []).map(q => [q.id, q]));
     return libraryItems.map(item => {
-      const quotaRelations = relationMap.get(item.id) || [];
+      const quotaRelations = libraryQuotaLinks(item, relationMap.get(item.id) || [], quotasById);
       const relationIds = quotaRelations.map(relation => relation.quotaItemId).filter(Boolean);
       const quotaItemIds = relationIds.length ? [...new Set(relationIds)] : (item.quotaItemIds || []);
       const composition = calculateQuotaRelations(quotaRelations, item.defaultQty);
-      return { ...item, quotaItemIds, quotaRelations, quotaCount: quotaRelations.length || quotaItemIds.length, referenceUnitPrice: composition.unitPrice, referenceBreakdown: composition.breakdown };
+      return { ...item, quotaItemIds, quotaRelations, quotaCount: quotaRelations.length || quotaItemIds.length, referencePriceStatus: composition.priceStatus, referenceUnitPrice: composition.unitPrice, referenceBreakdown: composition.breakdown };
     }).filter(item => {
       if (major && item.major !== major) return false;
       if (code && !clean(item.code).includes(code)) return false;
@@ -69,47 +73,66 @@ export const boqLibraryService = {
     if (!item) return null;
     const quotaRelations = await boqQuotaRelationService.libraryRelations(id);
     const composition = calculateQuotaRelations(quotaRelations, item.defaultQty);
-    return { ...item, quotaRelations, quotaItemIds: [...new Set(quotaRelations.map(row => row.quotaItemId).filter(Boolean))], quotaCount: quotaRelations.length, referenceUnitPrice: composition.unitPrice, referenceBreakdown: composition.breakdown };
+    return { ...item, quotaRelations, quotaItemIds: [...new Set(quotaRelations.map(row => row.quotaItemId).filter(Boolean))], quotaCount: quotaRelations.length, referencePriceStatus: composition.priceStatus, referenceUnitPrice: composition.unitPrice, referenceBreakdown: composition.breakdown };
   },
   async options(field) {
     return [...new Set((await boqLibraryRepo.all()).map(item => clean(item[field])).filter(Boolean))].sort();
   },
   async save(data) {
-    const all = await boqLibraryRepo.all();
-    const normalized = normalizeLibraryItem(data, { preserveCreatedAt: Boolean(data.id) });
-    if (!normalized.name || !normalized.unit) throw new Error('请填写清单名称和单位');
-    const duplicate = findDuplicateLibraryItem(all, normalized, normalized.id);
-    if (duplicate) throw new Error(`已存在相同清单：${duplicate.code || duplicate.name}`);
-    if (normalized.id) {
-      const saved = await boqLibraryRepo.update(normalized.id, normalized);
-      if (Array.isArray(data.quotaRelations)) await boqQuotaRelationService.replaceLibraryRelations(normalized.id, data.quotaRelations);
-      else if (Array.isArray(data.quotaItemIds)) {
-        const quotas = await quotaRepo.all();
-        const existingRelations = await boqQuotaRelationService.libraryRelations(normalized.id);
-        const next = data.quotaItemIds.map((quotaItemId, index) => existingRelations.find(row => row.quotaItemId === quotaItemId) || normalizeQuotaRelation({ quotaItemId, quotaSnapshot: quotaSnapshot(quotas.find(row => row.id === quotaItemId) || { id: quotaItemId }) }, { ownerId: normalized.id, order: index }));
-        await boqQuotaRelationService.replaceLibraryRelations(normalized.id, next);
+    return transactRecords(async repos => {
+      const all = await repos.boqLibraryRepo.all();
+      const old = data.id ? all.find(item => item.id === data.id) : null;
+      if (data.id && !old) throw new Error('清单已删除');
+      const item = normalizeLibraryItem({ ...old, ...data, id: data.id || uid() });
+      if (!item.name || !item.unit) throw new Error('请填写清单名称和单位');
+      const duplicate = findDuplicateLibraryItem(all, item, item.id);
+      if (duplicate) throw new Error(`已存在相同清单：${duplicate.code || duplicate.name}`);
+      for (const field of ['quotaRelations','quotaCount','referenceUnitPrice','referencePriceStatus','referenceBreakdown']) delete item[field];
+      if (old) {
+        for (const field of ['createdAt', 'referenceCount', 'lastReferencedAt', 'lastReferencedProjectName']) item[field] = old[field];
       }
-      return saved;
-    }
-    normalized.id = uid();
-    await boqLibraryRepo.upsert(normalized);
-    if (Array.isArray(data.quotaRelations)) await boqQuotaRelationService.replaceLibraryRelations(normalized.id, data.quotaRelations);
-    return normalized;
+      if (Array.isArray(data.quotaRelations) || Array.isArray(data.quotaItemIds)) {
+        const quotas = new Map((await repos.quotaRepo.all()).map(row => [row.id, row]));
+        const previous = old ? await loadLibraryLinks(repos, old) : [];
+        const links = Array.isArray(data.quotaRelations) ? data.quotaRelations.map(link => {
+          const quota = quotas.get(link.quotaItemId);
+          const base = defaultQuotaLink(item, quota, link.quotaItemId);
+          const provided = finiteAmount(link.quantityValue) !== null;
+          if (link.quantityValue != null && link.quantityValue !== '' && !provided) throw new Error('套用量必须是有效数字');
+          return { ...base, ...link, quotaSnapshot: link.quotaSnapshot || base.quotaSnapshot,
+            quantityValue: provided ? Number(link.quantityValue) : base.quantityValue,
+            quantityStatus: link.quantityStatus || (provided ? 'confirmed' : base.quantityStatus),
+            quantityOrigin: link.quantityOrigin || (provided ? 'manual' : base.quantityOrigin),
+            referenceStatus: quota ? link.referenceStatus || 'active' : 'missing' };
+        }) : item.quotaItemIds.flatMap(id => {
+          const matches = previous.filter(row => row.quotaItemId === id);
+          return matches.length ? matches : [defaultQuotaLink(item, quotas.get(id), id)];
+        });
+        await storeLibraryLinks(repos, item, links);
+      }
+      await repos.boqLibraryRepo.upsert(item);
+      return item;
+    });
   },
   async copy(id) {
-    const source = await boqLibraryRepo.findById(id);
-    if (!source) throw new Error('清单不存在');
-    const clone = normalizeLibraryItem({ ...source, id: '', code: '', name: `${source.name}（副本）`, referenceCount: 0, lastReferencedAt: '', lastReferencedProjectName: '' });
-    clone.id = uid();
-    await boqLibraryRepo.upsert(clone);
-    return clone;
+    return transactRecords(async repos => {
+      const source = await repos.boqLibraryRepo.findById(id);
+      if (!source) throw new Error('清单不存在');
+      const links = await loadLibraryLinks(repos, source);
+      const clone = normalizeLibraryItem({ ...source, id: uid(), code: '', createdAt: now(), name: `${source.name}（副本）`,
+        referenceCount: 0, lastReferencedAt: '', lastReferencedProjectName: '' });
+      delete clone.quotaRelations;
+      await storeLibraryLinks(repos, clone, links.map(link => ({ ...link, id: '' })));
+      await repos.boqLibraryRepo.upsert(clone);
+      return clone;
+    });
   },
   async remove(id) {
-    const relations = await boqLibraryQuotaRelationRepo.all();
-    await Promise.all([
-      boqLibraryRepo.remove(id),
-      boqLibraryQuotaRelationRepo.replaceAll(relations.filter(row => row.boqLibraryItemId !== id)),
-    ]);
+    return transactRecords(async repos => {
+      const relations = await repos.boqLibraryQuotaRelationRepo.all();
+      await repos.boqLibraryQuotaRelationRepo.replaceAll(relations.filter(row => row.boqLibraryItemId !== id));
+      await repos.boqLibraryRepo.replaceAll((await repos.boqLibraryRepo.all()).filter(row => row.id !== id));
+    });
   },
   async batchUpdate(ids, patch) {
     const all = await boqLibraryRepo.all();
@@ -181,12 +204,11 @@ export const boqLibraryService = {
       const owner = existing || item;
       if (replaceRelations) {
         const oldRelations = updatedRelations.get(owner.id) || originalRelations.filter(row => row.boqLibraryItemId === owner.id);
-        const nextRelations = item.quotaItemIds.map((quotaItemId, sortOrder) => {
-          const previous = oldRelations.find(row => row.quotaItemId === quotaItemId);
-          return previous ? { ...previous, sortOrder } : normalizeQuotaRelation({
-            quotaItemId, quotaSnapshot: quotaSnapshot(matched.find(row => row.id === quotaItemId)),
-          }, { ownerId: owner.id, order: sortOrder });
-        });
+        const retained = oldRelations.filter(row => item.quotaItemIds.includes(row.quotaItemId));
+        const uniqueQuotas = new Map(matched.map(quota => [quota.id, quota]));
+        const added = [...uniqueQuotas.values()].filter(quota => !retained.some(row => row.quotaItemId === quota.id))
+          .map((quota, index) => normalizeQuotaRelation(defaultQuotaLink(owner, quota), { ownerId: owner.id, order: retained.length + index }));
+        const nextRelations = [...retained, ...added];
         updatedRelations.set(owner.id, nextRelations);
       }
       result.success++;
@@ -206,33 +228,34 @@ export const boqLibraryService = {
     return result;
   },
   async applyToProject(libraryItemId, projectId) {
-    const [item, project, originalLines, originalRelations] = await Promise.all([boqLibraryRepo.findById(libraryItemId), projectRepo.findById(projectId), boqRepo.all(), projectBoqQuotaRelationRepo.all()]);
-    if (!item) throw new Error('清单库条目不存在');
-    if (!project) throw new Error('项目不存在');
-    const libraryRelations = await boqQuotaRelationService.libraryRelations(libraryItemId);
-    const projectCurrency = normalizeCurrency(project.currency);
-    const mismatched = libraryRelations.find(relation => normalizeCurrency(relation.quotaSnapshot?.currency) !== projectCurrency);
-    if (mismatched) throw new Error(`清单库中的定额币种与项目本位币 ${projectCurrency} 不一致，不能直接套用。`);
-    const composition = calculateQuotaRelations(libraryRelations, Number(item.defaultQty) || 0);
-    const unitPrice = composition.unitPrice;
-    const line = {
-      id: uid(), projectId, boqLibraryItemId: item.id, quotaItemId: libraryRelations.length === 1 ? libraryRelations[0].quotaItemId || '' : '', code: item.code,
-      name: item.name, feature: item.feature, unit: item.unit, qty: Number(item.defaultQty) || 0,
-      factor: 1, pricingMode: libraryRelations.length ? 'composition' : 'manual', compositionUnitPrice: unitPrice,
-      unitPrice, amount: calculateAmount(item.defaultQty, unitPrice, 1),
-      quotaPriceStatus: libraryRelations.length ? composition.priceStatus : '',
-      priceMissing: composition.priceStatus === 'missing', structureGroup: item.structureGroup || groupForLine(item),
-    };
-    try {
-      await boqRepo.replaceAll([...originalLines, line]);
-      await boqQuotaRelationService.copyLibraryToProject(item.id, projectId, line.id);
-      const referencePatch = { referenceCount: (Number(item.referenceCount) || 0) + 1, lastReferencedAt: now(), lastReferencedProjectName: project.name || '', updatedAt: now() };
-      await boqLibraryRepo.update(item.id, referencePatch);
-      await recomputeProjectCost(projectId);
+    return transactRecords(async repos => {
+      const item = await repos.boqLibraryRepo.findById(libraryItemId);
+      if (!item) throw new Error('清单库条目不存在');
+      if (item.status === 'inactive') throw new Error('该清单已停用');
+      const project = assertProjectEditable(await repos.projectRepo.findById(projectId));
+      const links = await loadLibraryLinks(repos, item);
+      if (links.some(link => link.referenceStatus === 'missing')) throw new Error('关联定额已删除，请先编辑清单并核对套用关系');
+      if (links.some(link => link.quantityStatus === 'needs_review')) throw new Error('定额套用量待确认，请先编辑清单并核对用量');
+      const projectCurrency = normalizeCurrency(project.currency);
+      if (links.some(link => normalizeCurrency(link.quotaSnapshot?.currency) !== projectCurrency)) {
+        throw new Error(`清单库中的定额币种与项目本位币 ${projectCurrency} 不一致，不能直接套用。`);
+      }
+      const qty = Number(item.defaultQty) || 0;
+      const composition = calculateQuotaRelations(links, qty);
+      if (links.length && !composition.calculable) throw new Error('总套用量需要大于零的清单工程量，请先编辑清单');
+      const line = {
+        id: uid(), projectId, boqLibraryItemId: item.id, quotaItemId: links.length === 1 ? links[0].quotaItemId : '',
+        code: item.code, name: item.name, feature: item.feature, unit: item.unit, qty, factor: 1,
+        pricingMode: links.length ? 'composition' : 'manual', compositionUnitPrice: composition.unitPrice,
+        unitPrice: composition.unitPrice, amount: calculateAmount(qty, composition.unitPrice, 1), quotaPriceStatus: links.length ? composition.priceStatus : '',
+        priceMissing: composition.priceStatus === 'missing', structureGroup: item.structureGroup || groupForLine(item),
+      };
+      await repos.boqRepo.upsert(line);
+      await storeProjectLinks(repos, links, projectId, line.id);
+      await repos.boqLibraryRepo.update(item.id, { referenceCount: (Number(item.referenceCount) || 0) + 1,
+        lastReferencedAt: now(), lastReferencedProjectName: project.name || '', updatedAt: now() });
+      await recomputeProjectCost(projectId, repos);
       return line;
-    } catch (error) {
-      await Promise.allSettled([boqRepo.replaceAll(originalLines), projectBoqQuotaRelationRepo.replaceAll(originalRelations)]);
-      throw error;
-    }
+    });
   },
 };
