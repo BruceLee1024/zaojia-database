@@ -1,4 +1,4 @@
-import { boqRepo, quotaResourceUsageRepo, resourceAttachmentRepo, resourcePriceRepo, resourceRepo } from '../data/repository.js?v=6.15';
+import { boqRepo, quotaRepo, quotaResourceUsageRepo, resourceAttachmentRepo, resourcePriceRepo, resourceRepo } from '../data/repository.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
 
 const RESOURCE_TYPES = new Set(['material', 'equipment']);
@@ -137,12 +137,14 @@ export const resourceService = {
   },
 
   async usage(id) {
-    const [quotaUsages, projectLines, prices, attachments] = await Promise.all([
+    const [allUsages, projectLines, prices, attachments, quotas] = await Promise.all([
       quotaResourceUsageRepo.byResource(id),
       boqRepo.all(),
       resourcePriceRepo.byResource(id),
-      resourceAttachmentRepo.byResource(id),
+      resourceAttachmentRepo.byResource(id), quotaRepo.all(),
     ]);
+    const quotaIds = new Set(quotas.map(item => item.id));
+    const quotaUsages = allUsages.filter(row => row.referenceStatus !== 'detached_quota' && quotaIds.has(row.quotaItemId));
     const lines = projectLines.filter(line => [
       line.resourceItemId,
       line.linkedResourceItemId,
@@ -157,7 +159,7 @@ export const resourceService = {
       priceCount: prices.length,
       attachmentCount: attachments.length,
       activeReferenceTotal: quotaUsages.length + lines.length,
-      total: quotaUsages.length + lines.length + prices.length + attachments.length,
+      total: allUsages.length + lines.length + prices.length + attachments.length,
     };
   },
 

@@ -4,7 +4,7 @@ import { dataEngineService } from '../services/dataEngineService.js?v=6.15';
 import { experienceService } from '../services/experienceService.js?v=6.15';
 import { resourceHealthService } from '../services/resourceHealthService.js?v=6.15';
 import { fmt, fmtMoney, esc } from '../utils/dom.js?v=6.15';
-import { hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { lineMissingPrice, quotaStatus } from '../utils/quotaPricing.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { formatCurrencySummary, normalizeCurrency } from '../utils/currency.js?v=6.15';
 import { ensureChart } from '../utils/vendorLoader.js?v=6.15&build=20261117b';
@@ -130,8 +130,8 @@ function buildDashboardStats({ quota, projects, boq, versions, engine, experienc
   const archivedTrend = mixedCurrencies ? null : buildMonthlyTrend(archived, 6);
   const totalCost = projects.reduce((s, p) => s + Number(p.totalCost || 0), 0);
   const archivedCost = archived.reduce((s, p) => s + Number(p.totalCost || 0), 0);
-  const missingQuota = quota.filter(q => hasMissingPrice(q.priceTotal));
-  const missingBoq = boq.filter(b => hasMissingPrice(b.unitPrice));
+  const missingQuota = quota.filter(q => quotaStatus(q) === 'missing');
+  const missingBoq = boq.filter(lineMissingPrice);
   const zeroQty = boq.filter(b => !(Number(b.qty) > 0));
   const factorRisk = boq.filter(b => Number(b.factor || 1) > 1.2 || Number(b.factor || 1) < 0.8);
   const unmatchedQuota = boq.filter(b => !b.quotaItemId);
@@ -144,7 +144,7 @@ function buildDashboardStats({ quota, projects, boq, versions, engine, experienc
       return {
         ...p,
         lineCount: lines.length,
-        missingCount: lines.filter(b => hasMissingPrice(b.unitPrice)).length,
+        missingCount: lines.filter(lineMissingPrice).length,
         versionCount: projectVersions.length,
         updatedSort: p.updatedAt || p.archivedAt || p.createdAt || '',
       };

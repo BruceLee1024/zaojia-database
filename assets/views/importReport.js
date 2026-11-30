@@ -22,6 +22,10 @@ export function impactDetails(row, fields = [], choice = '', editable = true) {
     notes.push([priceLabels[row.priceStatus], quote].filter(Boolean).join(' · '));
   }
   if (row.quotaAction) notes.push(`定额${actionLabels[row.quotaAction]}，库内单价 ${row.oldPrice ?? '—'} → ${row.newPrice}`);
+  if (row.basis) {
+    const price = row.basis.priceStatus === 'missing' ? '待补价' : fmtMoney(row.basis.price);
+    notes.push(`套用快照 ${[row.basis.feature, row.basis.unit, price].filter(Boolean).join(' · ')}`);
+  }
   if (row.parentRowNumber) notes.push(`归属第 ${row.parentRowNumber} 行清单`);
   if (row.children) notes.push(`替换 ${row.oldRelations.length} 条套用关系${row.oldRelations.length ? '（' + row.oldRelations.map(r => r.name).join('、') + '）' : ''}，新关联 ${row.children.length} 条${row.children.length ? '（第 ' + row.children.join('、') + ' 行）' : ''}`);
   for (const change of row.changes || []) {

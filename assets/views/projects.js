@@ -3,7 +3,7 @@ import { projectService } from '../services/projectService.js?v=6.15';
 import { indicatorService } from '../services/indicatorService.js?v=6.15';
 import { boqRepo, versionRepo } from '../data/repository.js?v=6.15';
 import { fmt, fmtMoney, esc, openModal, closeModal, toast, scopedDom } from '../utils/dom.js?v=6.15';
-import { hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { lineMissingPrice } from '../utils/quotaPricing.js?v=6.15';
 import { openReview } from './experience.js?v=6.15';
 import { archiveEligibility, archiveBlockerText } from '../services/projectWorkflow.js?v=6.15';
 import { suggestProjectInfo } from '../services/aiAssistService.js?v=6.15';
@@ -174,7 +174,7 @@ export async function render(workspace = document.getElementById('workspace')) {
 function buildProjectStatus(project, allBoq, allVersions) {
   const lines = allBoq.filter(b => b.projectId === project.id);
   const versions = allVersions.filter(v => v.projectId === project.id);
-  const missing = lines.filter(b => hasMissingPrice(b.unitPrice)).length;
+  const missing = lines.filter(lineMissingPrice).length;
   const priced = lines.length - missing;
   const completion = lines.length ? Math.round(priced / lines.length * 100) : 0;
   const unitCost = project.area ? Number(project.totalCost || 0) / Number(project.area) : 0;

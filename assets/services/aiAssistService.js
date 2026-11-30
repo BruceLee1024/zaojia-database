@@ -5,7 +5,8 @@ import { quotaRepo, projectRepo, boqRepo, versionRepo, indicatorRepo, experience
 import { boqService } from './boqService.js?v=6.15';
 import { versionService } from './versionService.js?v=6.15';
 import { searchAll } from './globalSearchService.js?v=6.15';
-import { calculateAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { lineMissingPrice, quotaPrice, quotaStatus, quotaUnitsPerLineUnit } from '../utils/quotaPricing.js?v=6.15';
+import { calculateAmount } from '../utils/costing.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { buildImportMapping } from './importMappingService.js?v=6.15';
 import { effectiveSpecialty, specialtyRank, specialtyMatchLabel } from '../utils/specialty.js?v=6.15';
@@ -16,14 +17,15 @@ export async function suggestBoqLine(line = {}, context = {}) {
   const best = candidates[0] || null;
   const unit = line.unit || best?.unit || inferUnit(line.name, line.feature);
   const feature = line.feature || inferFeature(line.name, context.project);
-  const unitPrice = hasMissingPrice(line.unitPrice) ? Number(best?.priceTotal || categoryAverage(await boqRepo.all(), line) || rulePrice(line)) : Number(line.unitPrice || best?.priceTotal || 0);
+  const referencePrice = quotaReferencePrice(best, unit);
+  const unitPrice = lineMissingPrice(line) ? referencePrice ?? (categoryAverage(await boqRepo.all(), line) || rulePrice(line)) : Number(line.unitPrice);
   const confidence = best?.score >= 6 ? 'high' : best?.score >= 3 ? 'medium' : 'low';
   const suggestions = [
     suggestion('feature', line.feature || '', feature, confidence, best ? `参考相似定额「${best.name}」补充项目特征` : '根据清单名称生成常用项目特征'),
     suggestion('unit', line.unit || '', unit, confidence, best ? `参考相似定额单位「${best.unit || unit}」` : '根据清单名称关键词判断单位'),
-    suggestion('unitPrice', line.unitPrice || 0, round2(unitPrice), confidence, best ? `参考企业定额「${best.name}」综合单价` : '基于同类清单均价或本地规则估算'),
+    suggestion('unitPrice', line.unitPrice || 0, round2(unitPrice), confidence, referencePrice !== null ? `参考企业定额「${best.name}」，已按清单单位换算` : '基于同类清单均价或本地规则估算'),
     suggestion('quotaId', line.quotaItemId || '', best?.id || '', confidence, best ? `匹配到相似定额，得分 ${best.score.toFixed(1)}` : '未找到高匹配定额'),
-    suggestion('priceNote', '', best ? `价格参考：${best.name}，${best.unit || '-'}，${round2(best.priceTotal || 0)} 元` : '价格参考：本地规则估算，建议人工复核', confidence, '用于保存前复核价格来源'),
+    suggestion('priceNote', '', referencePrice !== null ? `价格参考：${best.name}，${best.unit || '-'}，${round2(quotaPrice(best))} 元` : '价格参考：本地规则估算，建议人工复核', confidence, '用于保存前复核价格来源'),
   ].filter(item => item.suggestedValue !== '' && item.suggestedValue != null);
   return wrap({
     source: 'local',
@@ -49,7 +51,7 @@ export async function suggestBoqDraft(project = {}, brief = '', options = {}) {
       name: item.name || '',
       feature: item.feature || '',
       unit: item.unit || '',
-      unitPrice: Number(item.priceTotal || 0),
+      unitPrice: quotaPrice(item),
       score: Number(item.score || 0),
       confidence: item.score >= 5 ? 'high' : item.score >= 3 ? 'medium' : 'low',
       reason: `${specialtyMatchLabel(item, project.specialty)}；关键词匹配得分 ${item.score.toFixed(1)}`,
@@ -98,10 +100,10 @@ export async function suggestMissingPrices(lines = [], context = {}) {
   const quotas = context.quotas || await quotaRepo.all();
   const allBoq = await boqRepo.all();
   const suggestions = [];
-  for (const line of lines.filter(line => hasMissingPrice(line.unitPrice))) {
-    const best = rankQuotas(quotas, line)[0];
+  for (const line of lines.filter(lineMissingPrice)) {
+    const best = rankQuotas(quotas, line).find(candidate => quotaReferencePrice(candidate, line.unit) !== null);
     const avg = categoryAverage(allBoq, line);
-    const price = Number(best?.priceTotal || avg || rulePrice(line));
+    const price = quotaReferencePrice(best, line.unit) ?? (avg || rulePrice(line));
     const confidence = best?.score >= 6 ? 'high' : best?.score >= 3 || avg ? 'medium' : 'low';
     suggestions.push({
       lineId: line.id,
@@ -202,7 +204,7 @@ export async function suggestVersionSummary(projectId) {
     versionService.listByProject(projectId),
   ]);
   const total = lines.reduce((sum, line) => sum + Number(line.amount || 0), 0);
-  const missing = lines.filter(line => hasMissingPrice(line.unitPrice)).length;
+  const missing = lines.filter(lineMissingPrice).length;
   const zeroQty = lines.filter(line => !(Number(line.qty) > 0)).length;
   const prev = versions[0];
   const delta = prev ? total - Number(prev.totalCost || 0) : 0;
@@ -223,7 +225,7 @@ export async function reviewQuote(projectId) {
     versionRepo.byProject(projectId),
     indicatorRepo.all(),
   ]);
-  const missing = lines.filter(line => hasMissingPrice(line.unitPrice));
+  const missing = lines.filter(lineMissingPrice);
   const zeroQty = lines.filter(line => !(Number(line.qty) > 0));
   const factorRisk = lines.filter(line => Number(line.factor || 1) > 1.2 || Number(line.factor || 1) < 0.8);
   const duplicates = duplicateLines(lines);
@@ -304,7 +306,7 @@ export async function smartSearch(keyword = '') {
   if (/缺价|缺单价|0单价/.test(kw)) {
     const [projects, lines] = await Promise.all([projectRepo.all(), boqRepo.all()]);
     projects.forEach(project => {
-      const missing = lines.filter(line => line.projectId === project.id && hasMissingPrice(line.unitPrice));
+      const missing = lines.filter(line => line.projectId === project.id && lineMissingPrice(line));
       if (missing.length) extras.push({ id: `project-missing:${project.id}`, type: 'project', title: `${project.name} 缺价 ${missing.length} 条`, subtitle: '点击进入清单并筛选缺单价', targetView: 'boq', params: { projectId: project.id, priceStatus: 'missing' }, reason: '自然语言识别为缺价查询', actionLabel: '补缺价', icon: 'folder_managed', score: 120 });
     });
   }
@@ -434,16 +436,23 @@ function rankQuotas(quotas, line) {
     const exact = source && blob.includes(source) ? 4 : 0;
     const wordScore = words.reduce((sum, word) => sum + (blob.includes(word) ? 1 : 0), 0);
     const unitScore = item.unit && line?.unit && item.unit === line.unit ? 1.5 : 0;
-    const priceScore = hasMissingPrice(item.priceTotal) ? -1 : 1;
+    const priceScore = quotaStatus(item) === 'missing' ? -1 : 1;
     return { ...item, score: exact + wordScore + unitScore + priceScore, specialtyScore: specialtyRank(item, line?.specialty) };
   }).filter(item => item.score > 0).sort((a, b) => b.specialtyScore - a.specialtyScore || b.score - a.score);
 }
 
+function quotaReferencePrice(quota, unit) {
+  if (!quota || quotaStatus(quota) === 'missing') return null;
+  const ratio = quotaUnitsPerLineUnit(unit || quota.unit, quota.unit);
+  return ratio === null ? null : quotaPrice(quota) * ratio;
+}
+
 function categoryAverage(lines, line) {
   const cat = categoryGuess(line?.name || '');
-  const matched = lines.filter(item => item.id !== line?.id && !hasMissingPrice(item.unitPrice) && categoryGuess(item.name || '') === cat);
+  const matched = lines.filter(item => item.id !== line?.id && !lineMissingPrice(item) && categoryGuess(item.name || '') === cat
+    && quotaUnitsPerLineUnit(line?.unit, item.unit) !== null);
   if (!matched.length) return 0;
-  return matched.reduce((sum, item) => sum + Number(item.unitPrice || 0), 0) / matched.length;
+  return matched.reduce((sum, item) => sum + Number(item.unitPrice) * quotaUnitsPerLineUnit(line.unit, item.unit), 0) / matched.length;
 }
 
 function rulePrice(line = {}) {

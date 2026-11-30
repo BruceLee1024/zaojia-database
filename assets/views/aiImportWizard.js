@@ -342,7 +342,8 @@ function previewRowsHtml(rows, { isProjectImport, resourceImport }) {
     const child = bundle && row.data.rowKind === 'quota';
     const badge = bundle ? `<span class="badge ${child ? 'badge-yellow' : 'badge-blue'}">${child ? '定额' : '清单'}</span>` : '';
     const section = isProjectImport && row.data.sourceSectionName ? `<div class="mt-1 text-[11px] font-normal text-slate-500">${esc([row.data.sourceSectionCode, row.data.sourceSectionName].filter(Boolean).join(' '))}</div>` : '';
-    const price = row.data.unitPriceProvided === false && resourceImport ? '-' : row.data.unitPrice ?? row.data.priceTotal ?? '-';
+    const blankPrice = (resourceImport || child) ? row.data.unitPriceProvided === false : state.targetType === 'quota' && !row.data.priceProvided;
+    const price = blankPrice ? '—' : row.data.unitPrice ?? row.data.priceTotal ?? '—';
     const messages = (state.impactRows.get(row.id)?.issues || row.issues).map(issue => issue.message);
     if (row.issues.some(issue => issue.code === 'resource_price_pending')) messages.unshift('价格待确认');
     const action = { create: '可新增资源', update: '匹配已有资源', duplicate: '同批已有相同资源' }[row.resourceAction];

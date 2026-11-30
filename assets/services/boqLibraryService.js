@@ -1,7 +1,7 @@
 // 独立清单库：标准清单条目维护与套用到项目
 import { boqLibraryQuotaRelationRepo, boqLibraryRepo, boqRepo, projectBoqQuotaRelationRepo, projectRepo, quotaRepo } from '../data/repository.js?v=6.15';
 import { parseExcel, rowToBoqLibraryItem } from '../data/excel.js?v=6.15&build=20261127r1';
-import { calculateAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { calculateAmount } from '../utils/costing.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
 import { groupForLine, recomputeProjectCost } from './boqService.js?v=6.15';
 import { boqQuotaRelationService, calculateQuotaRelations, normalizeQuotaRelation, quotaSnapshot } from './boqQuotaRelationService.js?v=6.15';
@@ -220,7 +220,8 @@ export const boqLibraryService = {
       name: item.name, feature: item.feature, unit: item.unit, qty: Number(item.defaultQty) || 0,
       factor: 1, pricingMode: libraryRelations.length ? 'composition' : 'manual', compositionUnitPrice: unitPrice,
       unitPrice, amount: calculateAmount(item.defaultQty, unitPrice, 1),
-      priceMissing: hasMissingPrice(unitPrice), structureGroup: item.structureGroup || groupForLine(item),
+      quotaPriceStatus: libraryRelations.length ? composition.priceStatus : '',
+      priceMissing: composition.priceStatus === 'missing', structureGroup: item.structureGroup || groupForLine(item),
     };
     try {
       await boqRepo.replaceAll([...originalLines, line]);

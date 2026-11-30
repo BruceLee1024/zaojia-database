@@ -1,9 +1,11 @@
 // 定额库服务
-import { boqLibraryQuotaRelationRepo, quotaRepo, boqRepo, boqLibraryRepo, projectBoqQuotaRelationRepo } from '../data/repository.js?v=6.15';
+import { boqLibraryQuotaRelationRepo, quotaRepo, boqRepo, boqLibraryRepo, projectBoqQuotaRelationRepo, projectRepo, versionRepo } from '../data/repository.js?v=6.15';
 import { parseExcel, detectRowKind, rowToQuotaItem } from '../data/excel.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
-import { hasMissingPrice, quotaPriceStatus } from '../utils/costing.js?v=6.15';
-import { parseQuotaUnit } from './boqQuotaRelationService.js?v=6.15';
+import { finiteAmount, quotaPriceStatus } from '../utils/costing.js?v=6.15';
+import { lineMissingPrice, parseQuotaUnit, quotaPrice, quotaStatus, recordQuotaPrice } from '../utils/quotaPricing.js?v=6.15';
+import { listImportBatches, transactRecords } from '../data/importRepository.js?v=6.15';
+import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { normalizeQuotaBreakdown } from '../utils/quotaBreakdown.js?v=6.15';
 import { normalizeSpecialty } from '../utils/specialty.js?v=6.15';
 
@@ -11,24 +13,14 @@ import { quotaIdentity, indexIdentities, resolveImportMatch, importFieldChanges 
 
 export const quotaService = {
   /** 列出所有定额，支持分类/关键字过滤 */
-  async list({ keyword = '', category = '', specialty = '', unit = '', priceStatus = '' } = {}) {
-    const [items, libraryRelations, projectRelations] = await Promise.all([quotaRepo.all(), boqLibraryQuotaRelationRepo.all(), projectBoqQuotaRelationRepo.all()]);
-    const kw = keyword.toLowerCase();
-    return items.map(it => ({
-      ...it,
-      priceStatus: it.priceStatus || quotaPriceStatus(it.priceTotal, it.priceMissing !== true),
-      libraryUsageCount: libraryRelations.filter(row => row.quotaItemId === it.id).length,
-      projectUsageCount: projectRelations.filter(row => row.quotaItemId === it.id).length,
-    })).filter(it => {
-      if (category && (it.category || '未分类') !== category) return false;
-      if (specialty && normalizeSpecialty(it.specialty) !== specialty) return false;
-      if (unit && (it.unit || '') !== unit) return false;
-      if (priceStatus === 'missing' && !hasMissingPrice(it.priceTotal)) return false;
-      if (priceStatus === 'priced' && hasMissingPrice(it.priceTotal)) return false;
-      if (!kw) return true;
-      const blob = `${it.code || ''} ${it.specialty || ''} ${it.name} ${it.feature} ${(it.tags || []).join(' ')}`.toLowerCase();
-      return blob.includes(kw);
-    });
+  async list(filters = {}) {
+    const [items, refs] = await Promise.all([quotaRepo.all(), readReferences()]);
+    const rows = items.map(item => ({
+      ...item, priceTotal: quotaPrice(item), priceStatus: quotaStatus(item),
+      libraryUsageCount: refs.library.get(item.id)?.size || 0,
+      projectUsageCount: refs.project.get(item.id)?.size || 0,
+    }));
+    return filterQuotaRows(rows, filters);
   },
 
   /** 取得所有分类 */
@@ -51,73 +43,97 @@ export const quotaService = {
   async get(id) { return await quotaRepo.findById(id); },
 
   /** 创建/更新 */
-  async save(data) {
-    const normalized = {
-      ...data,
-      ...('breakdown' in data ? { breakdown: normalizeQuotaBreakdown(data.breakdown) } : {}),
-    };
-    if (data.id) {
-      return await quotaRepo.update(data.id, { ...normalized, updatedAt: new Date().toISOString() });
-    }
-    const obj = { ...normalized, breakdown: normalizeQuotaBreakdown(normalized.breakdown), id: uid(), updatedAt: new Date().toISOString() };
-    await quotaRepo.upsert(obj);
-    return obj;
+  async save(data, { copyFrom = '', reason = '' } = {}) {
+    return transactRecords(async repos => {
+      const old = data.id ? await repos.quotaRepo.findById(data.id) : null;
+      if (data.id && !old) throw new Error('定额已删除，请重新打开定额库');
+      const source = copyFrom ? await repos.quotaRepo.findById(copyFrom) : null;
+      if (copyFrom && !source) throw new Error('原定额已删除，无法复制');
+      const item = { ...(old || source), ...data, id: old?.id || uid(), updatedAt: new Date().toISOString() };
+      if (copyFrom) { delete item.priceHistory; item.copiedFromQuotaId = copyFrom; }
+      Object.assign(item, parseQuotaUnit(item.unit));
+      if (!item.unitBase) throw new Error('计价基数必须大于零');
+      item.breakdown = normalizeQuotaBreakdown(item.breakdown);
+      if ('priceTotal' in data) {
+        item.priceStatus = quotaPriceStatus(data.priceTotal, finiteAmount(data.priceTotal) !== null);
+        item.priceTotal = finiteAmount(data.priceTotal) ?? 0;
+      } else {
+        item.priceStatus = quotaStatus(item);
+        item.priceTotal = quotaPrice(item);
+      }
+      item.priceMissing = item.priceStatus === 'missing';
+      recordQuotaPrice(old, item, { kind: copyFrom ? 'copy' : 'manual', reason });
+      await repos.quotaRepo.upsert(item);
+      if (source) {
+        const rows = await repos.quotaResourceUsageRepo.all();
+        const copies = rows.filter(row => row.quotaItemId === source.id).map(row => ({ ...row, id: uid(), quotaItemId: item.id }));
+        if (copies.length) await repos.quotaResourceUsageRepo.replaceAll([...rows, ...copies]);
+      }
+      return item;
+    });
   },
 
-  /** 删除前先检查引用。强制删除会保留项目工作价，但把引用标记为已失效。 */
   async usage(id) {
-    const [projectLines, libraryItems, libraryRelations, projectRelations] = await Promise.all([boqRepo.all(), boqLibraryRepo.all(), boqLibraryQuotaRelationRepo.byQuota(id), projectBoqQuotaRelationRepo.byQuota(id)]);
-    const lines = projectLines.filter(line => line.quotaItemId === id);
-    const libraries = libraryItems.filter(item => (item.quotaItemIds || []).includes(id));
+    return describeUsage(id, await readReferences());
+  },
+
+  async trace(id) {
+    const [refs, projects, versions, batches] = await Promise.all([readReferences(), projectRepo.all(), versionRepo.all(), listImportBatches()]);
+    const projectById = new Map(projects.map(row => [row.id, row]));
+    const linkedIds = refs.project.get(id) || new Set();
+    const byLine = new Map();
+    for (const relation of refs.projectRelations) {
+      if (relation.quotaItemId !== id) continue;
+      const group = byLine.get(relation.projectBoqLineId) || [];
+      group.push(relation);
+      byLine.set(relation.projectBoqLineId, group);
+    }
+    const traceLine = (line, projectId, relations) => ({
+      id: line.id, name: line.name, unitPrice: finiteAmount(line.unitPrice), unit: line.unit,
+      status: lineMissingPrice(line) ? 'missing' : '', projectId, projectName: projectById.get(projectId)?.name || projectId, currency: projectById.get(projectId)?.currency || 'CNY',
+      snapshots: relations.filter(r => r.quotaItemId === id && r.quotaSnapshot).map(r => r.quotaSnapshot),
+    });
     return {
-      projectLineCount: new Set([...lines.map(line => line.id), ...projectRelations.map(row => row.projectBoqLineId)]).size,
-      projectIds: [...new Set([...lines.map(line => line.projectId), ...projectRelations.map(row => row.projectId)].filter(Boolean))],
-      libraryItemCount: new Set([...libraries.map(item => item.id), ...libraryRelations.map(row => row.boqLibraryItemId)]).size,
-      libraryItemIds: [...new Set([...libraries.map(item => item.id), ...libraryRelations.map(row => row.boqLibraryItemId)])],
-      relationCount: libraryRelations.length + projectRelations.length,
-      total: new Set([...lines.map(line => `p:${line.id}`), ...projectRelations.map(row => `p:${row.projectBoqLineId}`), ...libraries.map(item => `l:${item.id}`), ...libraryRelations.map(row => `l:${row.boqLibraryItemId}`)]).size,
+      projects: refs.lines.filter(line => linkedIds.has(line.id)).map(line => traceLine(line, line.projectId, byLine.get(line.id) || [])),
+      versions: versions.flatMap(v => (v.lines || [])
+        .filter(line => line.quotaItemId === id || line.quotaRelations?.some(r => r.quotaItemId === id))
+        .map(line => ({ ...traceLine(line, v.projectId, line.quotaRelations || []), currency: v.currency || projectById.get(v.projectId)?.currency || 'CNY', versionId: v.id, versionName: v.name }))),
+      imports: batches.filter(b => ['quota','boq_quota_bundle'].includes(b.targetType)).flatMap(b =>
+        (b.rows || []).filter(r => r.targetId === id && ['created','updated'].includes(r.status) && r.quotaAction !== 'reused')
+          .map(r => ({ name: b.sourceName, sheet: r.sheetName, row: r.sourceRowNumber, batchId: b.id }))),
     };
   },
 
   async remove(id, { force = false } = {}) {
-    const usage = await this.usage(id);
-    if (usage.total && !force) {
-      const err = new Error('该定额仍被项目清单或清单库引用，请先替换关联定额，或确认强制删除。');
-      err.code = 'QUOTA_IN_USE';
-      err.usage = usage;
-      throw err;
-    }
-    if (force && usage.total) {
-      const [lines, libraryItems, libraryRelations, projectRelations] = await Promise.all([boqRepo.all(), boqLibraryRepo.all(), boqLibraryQuotaRelationRepo.all(), projectBoqQuotaRelationRepo.all()]);
-      await Promise.all([
-        boqRepo.replaceAll(lines.map(line => line.quotaItemId === id ? {
-          ...line,
-          quotaReferenceStatus: 'missing',
-          quotaReferenceNote: '关联定额已删除，请重新匹配或确认保留当前项目单价。',
-        } : line)),
-        boqLibraryRepo.replaceAll(libraryItems.map(item => (item.quotaItemIds || []).includes(id) ? {
-          ...item,
-          quotaReferenceStatus: 'missing',
-          quotaItemIds: item.quotaItemIds.filter(quotaId => quotaId !== id),
-          updatedAt: new Date().toISOString(),
-        } : item)),
-        boqLibraryQuotaRelationRepo.replaceAll(libraryRelations.map(row => row.quotaItemId === id ? { ...row, referenceStatus: 'missing', updatedAt: new Date().toISOString() } : row)),
-        projectBoqQuotaRelationRepo.replaceAll(projectRelations.map(row => row.quotaItemId === id ? { ...row, referenceStatus: 'missing', updatedAt: new Date().toISOString() } : row)),
-      ]);
-    }
-    await quotaRepo.remove(id);
-    return usage;
+    return transactRecords(async repos => {
+      const refs = await readReferences(repos);
+      const usage = describeUsage(id, refs);
+      if (usage.total && !force) throw Object.assign(new Error('定额仍被项目清单或清单库引用'), { code: 'QUOTA_IN_USE', usage });
+      const broken = { quotaReferenceStatus: 'missing', quotaReferenceNote: '关联定额已删除，请重新匹配或确认保留当前项目单价。' };
+      if (usage.total) {
+        await repos.boqRepo.replaceAll(refs.lines.map(row => row.quotaItemId === id ? { ...row, ...broken } : row));
+        await repos.boqLibraryRepo.replaceAll(refs.libraries.map(item => item.quotaItemIds?.includes(id)
+          ? { ...item, quotaItemIds: item.quotaItemIds.filter(q => q !== id), quotaReferenceStatus: 'missing' } : item));
+        for (const [repo, rows] of [[repos.boqLibraryQuotaRelationRepo, refs.libraryRelations], [repos.projectBoqQuotaRelationRepo, refs.projectRelations]]) {
+          await repo.replaceAll(rows.map(row => row.quotaItemId === id ? { ...row, referenceStatus: 'missing' } : row));
+        }
+      }
+      const usages = await repos.quotaResourceUsageRepo.all();
+      if (usages.some(row => row.quotaItemId === id)) await repos.quotaResourceUsageRepo.replaceAll(usages.filter(row => row.quotaItemId !== id));
+      await repos.quotaRepo.replaceAll((await repos.quotaRepo.all()).filter(row => row.id !== id));
+      return usage;
+    });
   },
 
   /** 从 Excel 导入（定额库格式） */
   async importFromExcel(file) {
     const rows = await parseExcel(file);
     const normalizedRows = rows.map(row => detectRowKind(row) === 'quota' ? rowToQuotaItem(row) : null);
-    return this.importRows(normalizedRows, { sourceRows: rows });
+    return this.importRows(normalizedRows, { sourceRows: rows, sourceName: file.name });
   },
 
   /** 导入已经统一引擎标准化的定额行。 */
-  async importRows(inputRows = [], { sourceRows = null, updateExisting = true, choices = {}, repos = { quotaRepo } } = {}) {
+  async importRows(inputRows = [], { sourceRows = null, updateExisting = true, choices = {}, sourceName = '表格导入', batchId = '', repos = { quotaRepo } } = {}) {
     const items = (await repos.quotaRepo.all()).map(item => ({ ...item }));
     const byIdentity = indexIdentities(items, quotaIdentity);
     const result = {
@@ -151,14 +167,13 @@ export const quotaService = {
         result.warnings.push(`第 ${idx + 2} 行无法识别表头或缺少清单名称。`);
         return;
       }
-      const item = original ? rowToQuotaItem(original) : { ...input, priceTotal: Number(input?.priceTotal || 0), priceMissing: hasMissingPrice(input?.priceTotal) };
+      const item = original ? rowToQuotaItem(original) : input;
       if (!item.name) {
         result.failed++;
         result.rows.push({ index: idx, status: 'error', issues: [{ severity: 'error', message: '缺少清单名称' }] });
         result.warnings.push(`第 ${idx + 2} 行缺少清单名称，未导入。`);
         return;
       }
-      if (hasMissingPrice(item.priceTotal)) result.missingPrice++;
       const specialty = normalizeSpecialty(item.specialty);
       const identity = quotaIdentity(item);
       const match = resolveImportMatch(byIdentity.get(identity), choices[input?.rowId]);
@@ -175,18 +190,23 @@ export const quotaService = {
         return;
       }
       const obj = {
-        ...item,
-        specialty,
-        id: exist?.id || uid(),
-        category: exist?.category || item.category,
-        breakdown: normalizeQuotaBreakdown(exist?.breakdown),
-        useBreakdown: exist?.useBreakdown || false,
-        tags: exist?.tags || [],
-        ...parseQuotaUnit(item.unit),
-        priceStatus: quotaPriceStatus(item.priceTotal, item.priceMissing !== true),
+        ...exist, name: item.name, specialty, id: exist?.id || uid(),
+        unit: item.unit || exist?.unit || '', category: (original && !original['分类'] ? '' : item.category) || exist?.category || categoryGuess(item.name),
+        tags: item.tags ?? exist?.tags ?? [], useBreakdown: item.useBreakdown ?? exist?.useBreakdown ?? false,
+        breakdown: normalizeQuotaBreakdown({ ...exist?.breakdown, ...item.breakdown }),
         updatedAt: new Date().toISOString(),
       };
-      delete obj.rowId;
+      for (const field of ['code','feature','work','rule','source','edition','applicableRegion','priceNote','breakdownOrigin']) {
+        if (item[field] !== undefined && item[field] !== '') obj[field] = item[field];
+      }
+      const provided = item.priceProvided ?? (finiteAmount(item.priceTotal) !== null && (Number(item.priceTotal) !== 0 || !item.priceMissing));
+      obj.priceTotal = provided ? Number(item.priceTotal) : exist ? quotaPrice(exist) : 0;
+      obj.priceStatus = provided ? quotaPriceStatus(obj.priceTotal) : exist ? quotaStatus(exist) : 'missing';
+      obj.priceMissing = obj.priceStatus === 'missing';
+      if (obj.priceMissing) result.missingPrice++;
+      Object.assign(obj, parseQuotaUnit(obj.unit));
+      obj.lastImport = { sourceName, sheetName: input?.sheetName || '', rowNumber: input?.sourceRowNumber ?? idx + 2, batchId };
+      recordQuotaPrice(exist, obj, { kind: 'import', ...obj.lastImport, reason: item.priceNote || '' });
       result.rows.push({ index: idx, status: exist ? 'updated' : 'created', targetId: obj.id, alternatives: match.alternatives, changes: importFieldChanges(exist, obj) });
       if (exist) { Object.assign(exist, obj); result.updated++; }
       else { items.push(obj); byIdentity.set(identity, [obj]); result.added++; }
@@ -194,8 +214,49 @@ export const quotaService = {
     });
     if (result.success) await repos.quotaRepo.replaceAll(items);
     if (result.missingPrice) {
-      result.warnings.push(`${result.missingPrice} 条定额综合单价为空或为 0，生成报价时会按 0 计。`);
+      result.warnings.push(`${result.missingPrice} 条定额缺少综合单价，待补价。`);
     }
     return result;
   },
 };
+
+export function filterQuotaRows(rows, { keyword = '', category = '', specialty = '', unit = '', priceStatus = '' } = {}) {
+  const kw = keyword.toLowerCase();
+  return rows.filter(it => {
+    if (category && (it.category || '未分类') !== category) return false;
+    if (specialty && normalizeSpecialty(it.specialty) !== specialty) return false;
+    if (unit && (it.unit || '') !== unit) return false;
+    if (priceStatus === 'priced' && it.priceStatus === 'missing') return false;
+    if (priceStatus && priceStatus !== 'priced' && priceStatus !== it.priceStatus) return false;
+    if (!kw) return true;
+    const blob = `${it.code || ''} ${it.specialty || ''} ${it.name} ${it.feature} ${(it.tags || []).join(' ')}`.toLowerCase();
+    return blob.includes(kw);
+  });
+}
+
+async function readReferences(repos = { boqRepo, boqLibraryRepo, projectBoqQuotaRelationRepo, boqLibraryQuotaRelationRepo }) {
+  const [lines, libraries, projectRelations, libraryRelations] = await Promise.all([
+    repos.boqRepo.all(), repos.boqLibraryRepo.all(), repos.projectBoqQuotaRelationRepo.all(), repos.boqLibraryQuotaRelationRepo.all(),
+  ]);
+  const project = new Map(), library = new Map();
+  function add(map, quotaId, ownerId) {
+    if (!quotaId || !ownerId) return;
+    if (!map.has(quotaId)) map.set(quotaId, new Set());
+    map.get(quotaId).add(ownerId);
+  }
+  for (const row of lines) add(project, row.quotaItemId, row.id);
+  for (const row of projectRelations) add(project, row.quotaItemId, row.projectBoqLineId);
+  for (const row of libraries) for (const q of row.quotaItemIds || []) add(library, q, row.id);
+  for (const row of libraryRelations) add(library, row.quotaItemId, row.boqLibraryItemId);
+  return { project, library, lines, libraries, projectRelations, libraryRelations };
+}
+
+function describeUsage(id, refs) {
+  const lines = refs.project.get(id) || new Set();
+  const libraryItemIds = [...(refs.library.get(id) || [])];
+  const relations = refs.projectRelations.filter(row => row.quotaItemId === id);
+  return { projectLineCount: lines.size, libraryItemIds, libraryItemCount: libraryItemIds.length,
+    projectIds: [...new Set([...refs.lines.filter(row => lines.has(row.id)), ...relations].map(row => row.projectId).filter(Boolean))],
+    relationCount: relations.length + refs.libraryRelations.filter(row => row.quotaItemId === id).length,
+    total: lines.size + libraryItemIds.length };
+}

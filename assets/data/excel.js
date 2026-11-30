@@ -3,9 +3,10 @@
 //   A) 定额库：清单名称/项目特征/工作内容/工程量计算规则/单位/综合单价/综合单价组成
 //   B] 工程量清单：序号/项目编码/项目名称/项目特征/计量单位/工程数量/综合单价/合价
 import { categoryGuess } from '../utils/stats.js?v=6.15';
-import { calculateAmount } from '../utils/costing.js?v=6.15';
+import { quotaPrice, quotaStatus } from '../utils/quotaPricing.js?v=6.15';
+import { calculateAmount, storedLineAmount } from '../utils/costing.js?v=6.15';
 import { normalizeImportHeader } from '../services/importMappingService.js?v=6.15&build=20261127r1';
-import { getImportSchema } from '../services/importSchemaService.js?v=6.15&build=20261127r1';
+import { getImportSchema, normalizeImportNumber } from '../services/importSchemaService.js?v=6.15&build=20261127r1';
 import { detectImportRegions } from './importEngine.js?v=6.15&build=20261127r1';
 import { ensureXlsx } from '../utils/vendorLoader.js?v=6.15&build=20261117b';
 
@@ -14,7 +15,7 @@ const HEADER_BOQ    = ['序号', '项目编码', '项目名称', '项目特征',
 const QUOTA_BREAKDOWN_HEADERS = ['人工', '材料', '设备', '机械', '管理费', '利润', '风险'];
 export const QUOTA_EXPORT_HEADERS = [
   '专业', '分类', '定额编码', '清单名称', '项目特征', '工作内容', '工程量计算规则', '单位', '综合单价',
-  '启用人材机拆分', ...QUOTA_BREAKDOWN_HEADERS, '关键词标签',
+  '启用人材机拆分', ...QUOTA_BREAKDOWN_HEADERS, '关键词标签', '定额来源', '适用地区', '定额版本', '调价依据', '分项依据',
 ];
 
 function firstValue(row, keys) {
@@ -361,9 +362,13 @@ export function detectRowKind(row) {
 /** 把 Excel 行转成 quota_item */
 export function rowToQuotaItem(row) {
   const rawPrice = row['综合单价'];
-  const priceTotal = parseFloat(rawPrice) || 0;
+  const amount = normalizeImportNumber(rawPrice, { fallback: null });
   const { name, feature } = splitNameFeature(row);
-  const breakdown = Object.fromEntries(QUOTA_BREAKDOWN_HEADERS.map(key => [key, parseFloat(row[key]) || 0]));
+  const breakdown = {};
+  for (const key of QUOTA_BREAKDOWN_HEADERS) {
+    const value = normalizeImportNumber(row[key], { fallback: null });
+    if (value !== null) breakdown[key] = value;
+  }
   return {
     code: firstValue(row, ['定额编码', '编码', '项目编码']) || '',
     specialty: firstValue(row, ['专业', '适用专业']),
@@ -373,11 +378,12 @@ export function rowToQuotaItem(row) {
     work:     row['工作内容'] || '',
     rule:     row['工程量计算规则'] || '',
     unit:     firstValue(row, ['单位', '计量单位']),
-    priceTotal,
-    priceMissing: !(priceTotal > 0),
-    useBreakdown: ['是', 'true', '1', '启用'].includes(String(row['启用人材机拆分'] || '').trim().toLowerCase()),
+    priceTotal: amount ?? 0, priceProvided: amount !== null, priceMissing: amount === null,
+    useBreakdown: row['启用人材机拆分'] == null || row['启用人材机拆分'] === '' ? undefined : ['是', 'true', '1', '启用'].includes(String(row['启用人材机拆分']).trim().toLowerCase()),
     breakdown,
-    tags: String(row['关键词标签'] || '').split(/[,，]/).map(item => item.trim()).filter(Boolean),
+    tags: row['关键词标签'] ? String(row['关键词标签']).split(/[,，]/).map(item => item.trim()).filter(Boolean) : undefined,
+    source: row['定额来源'], applicableRegion: row['适用地区'], edition: row['定额版本'],
+    priceNote: row['调价依据'], breakdownOrigin: row['分项依据'],
   };
 }
 
@@ -422,7 +428,7 @@ export function rowToBoqLibraryItem(row) {
 /** 导出 Excel 报价单 */
 export async function exportBOQExcel(project, boq) {
   const XLSX = await ensureXlsx();
-  const total = boq.reduce((s, b) => s + (b.amount || 0), 0);
+  const total = boq.reduce((s, b) => s + storedLineAmount(b), 0);
   const aoa = [
     [`项目名称：${project.name}      类型：${project.type || ''}      规模：${project.scale || ''}`],
     [`日处理量：${project.dailyCapacity || ''} 万m³/d      面积：${project.area || ''} ㎡      导出时间：${new Date().toLocaleString('zh-CN')}`],
@@ -447,9 +453,9 @@ export async function exportBOQExcel(project, boq) {
     sequence += 1;
     aoa.push([
       sequence, b.code || '', b.name, b.feature || '', b.unit || '',
-      Number(b.qty || 0), Number(b.unitPrice || 0), Number(b.amount || 0),
+      Number(b.qty || 0), Number(b.unitPrice || 0), storedLineAmount(b),
     ]);
-    if (sectionKey) activeSectionTotal += Number(b.amount || 0);
+    if (sectionKey) activeSectionTotal += storedLineAmount(b);
   });
   flushSectionSubtotal();
   aoa.push([]);
@@ -537,10 +543,11 @@ export async function exportCostEstimateExcel(project, lines, summary) {
 /** 导出定额库模板 */
 export async function exportQuotaTemplate() {
   const XLSX = await ensureXlsx();
-  const data = [
-    ['专业', '分类', '清单名称', '项目特征', '工作内容', '工程量计算规则', '单位', '综合单价', '综合单价组成'],
-    ['土建建筑', '土石方与支护', '机械挖一般土方', '土壤类别：综合；开挖深度：按实际', '挖土、弃土、清理机下余土', '按开挖前天然密实体积计算', 'm³', 5, '人工+机械+管理+利润+风险'],
-  ];
+  const data = [QUOTA_EXPORT_HEADERS, ...quotaExportRows([{
+    specialty: '土建建筑', category: '土石方与支护', code: '示例-01', name: '机械挖一般土方',
+    feature: '综合土壤，按实际开挖深度', work: '挖土、弃土、清理机下余土', rule: '按开挖前天然密实体积计算',
+    unit: 'm³', priceTotal: 5, useBreakdown: true, breakdown: { 人工: 1, 机械: 4 }, source: '模板示例',
+  }])];
   const ws = XLSX.utils.aoa_to_sheet(data);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, '定额库模板');
@@ -552,10 +559,10 @@ export function quotaExportRows(items = []) {
   return items.map(item => {
     const breakdown = item.breakdown || {};
     return [
-      item.specialty || '', item.category || '', item.code || '', item.name || '', item.feature || '', item.work || '', item.rule || '', item.unit || '', Number(item.priceTotal || 0),
+      item.specialty || '', item.category || '', item.code || '', item.name || '', item.feature || '', item.work || '', item.rule || '', item.unit || '', quotaStatus(item) === 'missing' ? '' : quotaPrice(item),
       item.useBreakdown ? '是' : '否',
       ...QUOTA_BREAKDOWN_HEADERS.map(key => Number(breakdown[key] || 0)),
-      (item.tags || []).join('，'),
+      (item.tags || []).join('，'), item.source || '', item.applicableRegion || '', item.edition || '', item.priceNote || '', item.breakdownOrigin || '',
     ];
   });
 }
@@ -565,7 +572,7 @@ export async function exportQuotaLibraryExcel(items = [], { fileName } = {}) {
   const rows = quotaExportRows(items);
   if (!rows.length) throw new Error('当前定额库没有可导出的条目');
   const ws = XLSX.utils.aoa_to_sheet([QUOTA_EXPORT_HEADERS, ...rows]);
-  ws['!cols'] = [14, 16, 16, 28, 48, 36, 36, 10, 14, 14, ...QUOTA_BREAKDOWN_HEADERS.map(() => 12), 24].map(wch => ({ wch }));
+  ws['!cols'] = [14, 16, 16, 28, 48, 36, 36, 10, 14, 14, ...QUOTA_BREAKDOWN_HEADERS.map(() => 12), 24, 24, 16, 16, 36, 20].map(wch => ({ wch }));
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, '定额库');
   const stamp = new Date().toISOString().slice(0, 10);

@@ -1,19 +1,20 @@
-import { boqRepo, quotaResourceUsageRepo, resourceAttachmentRepo, resourcePriceRepo, resourceRepo } from '../data/repository.js?v=6.15';
+import { boqRepo, quotaRepo, quotaResourceUsageRepo, resourceAttachmentRepo, resourcePriceRepo, resourceRepo } from '../data/repository.js?v=6.15';
 import { localDateKey } from '../utils/localDate.js?v=6.15';
 import { getUsageComparisonReasons } from './quotaResourceService.js?v=6.15';
-import { selectCurrentResourcePrice, selectResourcePrice } from './resourcePriceService.js?v=6.15';
+import { selectCurrentResourcePrice, selectUsableResourcePrice, selectResourcePrice } from './resourcePriceService.js?v=6.15';
 import { resourceCodeIdentity, resourceCompositeIdentity } from './resourceService.js?v=6.15';
 
 export const resourceHealthService = {
   async getHealth({ today = localDateKey() } = {}) {
-    const [resources, prices, attachments, usages, projectLines] = await Promise.all([
+    const [resources, prices, attachments, usages, projectLines, quotas] = await Promise.all([
       resourceRepo.all(),
       resourcePriceRepo.all(),
       resourceAttachmentRepo.all(),
       quotaResourceUsageRepo.all(),
-      boqRepo.all(),
+      boqRepo.all(), quotaRepo.all(),
     ]);
-    return buildResourceHealth({ resources, prices, attachments, usages, projectLines, today });
+    const quotaIds = new Set(quotas.map(row => row.id));
+    return buildResourceHealth({ resources, prices, attachments, usages: usages.filter(row => row.referenceStatus !== 'detached_quota' && quotaIds.has(row.quotaItemId)), projectLines, today });
   },
 };
 
@@ -43,7 +44,7 @@ export function buildResourceHealth({ resources = [], prices = [], attachments =
   const pendingQuotaUpdates = summarizeQuotaUpdates(usages
     .map(usage => {
       const resource = activeById.get(usage.resourceId) || resources.find(item => item.id === usage.resourceId) || null;
-      const currentPrice = resource ? selectCurrentResourcePrice(resource, prices, today) : null;
+      const currentPrice = selectUsableResourcePrice(resource, prices, { asOf: today, ...usage.pricingContext, priceBasis: 'delivered' });
       return { resource, price: currentPrice, usage };
     })
     .filter(({ resource, price, usage }) => getUsageComparisonReasons(usage, resource, price).length > 0));

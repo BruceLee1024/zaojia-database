@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { storageGet, storageSet } from '../assets/data/storage.js?v=6.15';
 import { STORES, resourceRepo, resourcePriceRepo, quotaResourceUsageRepo, resourceAttachmentRepo } from '../assets/data/repository.js?v=6.15';
 import { resourceService, resourceIdentity } from '../assets/services/resourceService.js?v=6.15';
 import { resourcePriceService } from '../assets/services/resourcePriceService.js?v=6.15';
@@ -244,11 +245,11 @@ async function resetDomainStores() {
 }
 
 async function globalStoreGet(store) {
-  return JSON.parse(globalThis.localStorage.getItem(store) || 'null') || [];
+  return (await storageGet(store)) || [];
 }
 
 async function globalStoreSet(store, value) {
-  globalThis.localStorage.setItem(store, JSON.stringify(value));
+  await storageSet(store, value);
 }
 
 function memoryStorage() {

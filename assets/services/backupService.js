@@ -22,6 +22,11 @@ export function createRepositoryBackupAdapter({ getStore, setStore, getAttachmen
 export async function createLegacyJsonBackup(adapter, aiConfig = {}) {
   const data = { app: BACKUP_APP, schemaVersion: BACKUP_SCHEMA_VERSION };
   for (const store of BACKUP_STORES) data[store] = await adapter.getStore(store);
+  // Older releases deleted the quota without removing its usage rows. Preserve these
+  // original snapshots in backups while keeping detached rows out of active references.
+  const quotaIds = new Set(data.quota_items.map(row => row.id));
+  data.quota_resource_usages = data.quota_resource_usages.map(row =>
+    quotaIds.has(row.quotaItemId) ? row : { ...row, referenceStatus: 'detached_quota' });
   data.ai_config = toBackupSafeAIConfig(aiConfig);
   validateBackupJson(data);
   return data;
@@ -306,7 +311,7 @@ function validateBusinessSemantics(stores) {
     if (!resourceIds.has(price.resourceId)) throw backupError('BACKUP_SEMANTIC_INVALID', `资源价格 ${price.id} 引用了不存在的资源。`);
   }
   for (const usage of stores.quota_resource_usages) {
-    if (!resourceIds.has(usage.resourceId) || !quotaIds.has(usage.quotaItemId)) {
+    if (!resourceIds.has(usage.resourceId) || (!quotaIds.has(usage.quotaItemId) && usage.referenceStatus !== 'detached_quota')) {
       throw backupError('BACKUP_SEMANTIC_INVALID', `定额资源用量 ${usage.id} 存在无效引用。`);
     }
     if (usage.selectedPriceId) {

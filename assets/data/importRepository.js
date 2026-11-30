@@ -38,7 +38,13 @@ export function importWorkspace(profile) {
       async byProject(id) { return (await repo.all()).filter(row => row.projectId === id); },
       async findById(id) { return (await repo.all()).find(row => row.id === id); },
       async update(id, patch) { await repo.replaceAll((await repo.all()).map(row => row.id === id ? { ...row, ...patch } : row)); },
-      async upsert(item) { await repo.replaceAll([...(await repo.all()).filter(row => row.id !== item.id), item]); },
+      async upsert(item) {
+        const rows = [...await repo.all()];
+        const index = rows.findIndex(row => row.id === item.id);
+        if (index === -1) rows.push(item);
+        else rows[index] = item;
+        await repo.replaceAll(rows);
+      },
     };
     repos[name] = repo;
   }

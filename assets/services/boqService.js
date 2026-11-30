@@ -2,14 +2,13 @@
 import { dataCandidateRepo, boqRepo, projectBoqQuotaRelationRepo, projectRepo, quotaRepo, resourcePriceRepo, resourceRepo, versionRepo } from '../data/repository.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
 import { pickBestQuota, categoryGuess } from '../utils/stats.js?v=6.15';
-import { calculateAmount, finiteAmount, storedLineAmount } from '../utils/costing.js?v=6.15';
-import { hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { calculateAmount, finiteAmount, storedLineAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
 import { localDateKey } from '../utils/localDate.js?v=6.15';
 import { createSerializedKeyCoordinator } from '../utils/requestCoordinator.js?v=6.15';
 import { assertResourceAvailableForNewUse } from './resourceService.js?v=6.15';
 import { assertPriceUsableForCosting } from './resourcePriceService.js?v=6.15';
 import { assertProjectEditable, assertProjectEditableById } from './projectLockService.js?v=6.15';
-import { quotaPrice, quotaStatus, quotaUnitsPerLineUnit, lineMissingPrice } from '../utils/quotaPricing.js?v=6.15';
+import { quotaPrice, quotaStatus, quotaUnitsPerLineUnit, lineMissingPrice, parseQuotaUnit } from '../utils/quotaPricing.js?v=6.15';
 import { transactRecords } from '../data/importRepository.js?v=6.15';
 import { calculateQuotaRelations, normalizeQuotaRelation, quotaSnapshot } from './boqQuotaRelationService.js?v=6.15';
 import { normalizeCurrency } from '../utils/currency.js?v=6.15';
@@ -29,6 +28,7 @@ export const boqService = {
       assertProjectEditable(project);
       const quota = await repos.quotaRepo.findById(quotaItemId);
       if (!quota) throw new Error('定额不存在');
+      if (!parseQuotaUnit(quota.unit).unitBase) throw new Error('请先修正定额的计价基数');
       assertCurrencyMatch(project.currency, quota.currency, '定额');
       const line = {
         id: uid(), projectId, quotaItemId, code: '', name: quota.name, feature: quota.feature || '',
@@ -134,7 +134,9 @@ export const boqService = {
     };
     const created = [equipmentLine];
     if (installQuota) {
-      const installPrice = quotaPrice(installQuota);
+      const installRatio = quotaUnitsPerLineUnit(resource.unit, installQuota.unit || resource.unit);
+      if (installRatio === null) throw new Error('安装定额与设备的计量单位无法换算，请单独加入安装定额并填写工程量');
+      const installPrice = quotaPrice(installQuota) * installRatio;
       created.push({
         id: uid(),
         projectId,
@@ -145,7 +147,7 @@ export const boqService = {
         code: '',
         name: installQuota.name,
         feature: installQuota.feature || '',
-        unit: installQuota.unit || resource.unit,
+        unit: resource.unit,
         qty: quantity,
         factor: 1,
         unitPrice: installPrice,
@@ -178,28 +180,31 @@ export const boqService = {
 
   /** 修改一条 */
   async update(id, patch) {
-    const all = await boqRepo.all();
-    const b = all.find(x => x.id === id);
-    if (!b) return null;
-    await assertProjectEditableById(b.projectId);
-    const updated = { ...b, ...patch };
-    if (updated.pricingMode === 'composition' && ('qty' in patch || 'pricingMode' in patch)) {
-      const relations = await projectBoqQuotaRelationRepo.byBoqLine(id);
-      if (relations.length) {
-        const composition = calculateQuotaRelations(relations, updated.qty);
-        updated.compositionUnitPrice = composition.unitPrice;
-        updated.unitPrice = composition.unitPrice;
+    return transactRecords(async repos => {
+      const previous = await repos.boqRepo.findById(id);
+      if (!previous) return null;
+      assertProjectEditable(await repos.projectRepo.findById(previous.projectId));
+      const updated = { ...previous, ...patch };
+      if (updated.pricingMode === 'composition' && ('qty' in patch || 'pricingMode' in patch)) {
+        const relations = (await repos.projectBoqQuotaRelationRepo.byProject(previous.projectId)).filter(row => row.projectBoqLineId === id);
+        if (relations.length) {
+          const composition = calculateQuotaRelations(relations, updated.qty);
+          updated.quotaPriceStatus = composition.priceStatus;
+          updated.compositionUnitPrice = composition.unitPrice;
+          updated.unitPrice = composition.unitPrice;
+        }
+      } else if (updated.quotaItemId && 'unitPrice' in patch && patch.unitPrice !== previous.unitPrice) {
+        updated.quotaPriceStatus = quotaStatus({ priceTotal: updated.unitPrice });
       }
-    }
-    if (['qty', 'unitPrice', 'factor'].some(key => Number(updated[key]) !== Number(b[key]) && updated[key] !== b[key])) {
-      if (b.amountRule) updated.amountRule = 'calculated';
-      updated.amount = calculateAmount(updated.qty, updated.unitPrice, updated.factor);
-      if (updated.quotaItemId && Number(updated.unitPrice) !== Number(b.unitPrice)) updated.quotaPriceStatus = quotaStatus({ priceTotal: updated.unitPrice });
+      if (['qty', 'unitPrice', 'factor'].some(key => Number(updated[key]) !== Number(previous[key]) && updated[key] !== previous[key])) {
+        if (previous.amountRule) updated.amountRule = 'calculated';
+        updated.amount = calculateAmount(updated.qty, updated.unitPrice, updated.factor);
+      }
       updated.priceMissing = lineMissingPrice(updated);
-    }
-    await boqRepo.update(id, updated);
-    await recomputeProjectCost(updated.projectId);
-    return updated;
+      await repos.boqRepo.update(id, updated);
+      await recomputeProjectCost(updated.projectId, repos);
+      return updated;
+    });
   },
 
   /** 删除一条 */
@@ -354,7 +359,7 @@ export const boqService = {
       const project = await repos.projectRepo.findById(line.projectId);
       assertProjectEditable(project);
       assertCurrencyMatch(project.currency, quota.currency, '定额');
-      if (!quota.unit) throw new Error('请先补全定额的计价单位');
+      if (!quota.unit || !parseQuotaUnit(quota.unit).unitBase) throw new Error('请先修正定额的计价单位和基数');
       const ratio = quotaUnitsPerLineUnit(line.unit, quota.unit);
       const measured = finiteAmount(quantityInQuotaUnit);
       if (ratio === null && (measured === null || measured < 0)) throw new Error('单位无法直接换算，请按新定额单位填写工程量');

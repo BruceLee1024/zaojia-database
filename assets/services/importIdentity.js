@@ -34,7 +34,7 @@ export function resolveImportMatch(matches = [], choice) {
   return { status: 'conflict', alternatives, message: '库中有多条同身份记录，请选择目标或跳过' };
 }
 
-const ignored = new Set(['id', 'updatedAt', 'createdAt', 'sheetName', 'regionId', 'sourceRowNumber', 'sourceRowNumbers']);
+const ignored = new Set(['id', 'updatedAt', 'createdAt', 'sheetName', 'regionId', 'sourceRowNumber', 'sourceRowNumbers', 'lastImport', 'priceHistory']);
 export function importFieldChanges(before, after) {
   if (!before) return [];
   return Object.keys(after).filter(key => !ignored.has(key) && JSON.stringify(before[key] ?? '') !== JSON.stringify(after[key] ?? ''))

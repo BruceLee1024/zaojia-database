@@ -1,7 +1,9 @@
-import { quotaRepo, quotaResourceUsageRepo, resourcePriceRepo, resourceRepo } from '../data/repository.js?v=6.15';
+import { quotaRepo, quotaResourceUsageRepo, resourceRepo } from '../data/repository.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
-import { resourcePriceService } from './resourcePriceService.js?v=6.15';
-import { assertPriceUsableForCosting } from './resourcePriceService.js?v=6.15';
+import { transactRecords } from '../data/importRepository.js?v=6.15';
+import { recordQuotaPrice } from '../utils/quotaPricing.js?v=6.15';
+import { quotaPriceStatus } from '../utils/costing.js?v=6.15';
+import { resourcePriceService, selectUsableResourcePrice, assertPriceUsableForCosting } from './resourcePriceService.js?v=6.15';
 import { assertResourceAvailableForNewUse } from './resourceService.js?v=6.15';
 import { normalizeQuotaBreakdown, QUOTA_BREAKDOWN_KEYS } from '../utils/quotaBreakdown.js?v=6.15';
 
@@ -11,10 +13,12 @@ export const quotaResourceService = {
   },
 
   async removeUsage(usageId) {
-    const usage = await quotaResourceUsageRepo.findById(usageId);
-    if (!usage) return null;
-    await quotaResourceUsageRepo.remove(usageId);
-    return usage;
+    return transactRecords(async repos => {
+      const rows = await repos.quotaResourceUsageRepo.all();
+      const usage = rows.find(row => row.id === usageId);
+      if (usage) await repos.quotaResourceUsageRepo.replaceAll(rows.filter(row => row.id !== usageId));
+      return usage || null;
+    });
   },
 
   async compareUsage(usageId) {
@@ -46,83 +50,89 @@ export const quotaResourceService = {
   },
 
   async refreshUsageSnapshot(usageId) {
-    const usage = await quotaResourceUsageRepo.findById(usageId);
-    if (!usage) throw new Error('定额资源用量不存在');
-    const [resource, currentPrice] = await Promise.all([
-      resourceRepo.findById(usage.resourceId),
-      resourcePriceService.getCurrentPrice(usage.resourceId, payloadPricingContext(usage)),
-    ]);
-    if (!resource) throw new Error('材料或设备已失效，无法刷新快照');
-    if (!currentPrice) throw new Error('当前材料或设备没有可用价格');
-    assertResourceAvailableForNewUse(resource);
-    assertPriceUsableForCosting(currentPrice, resource, { context: 'quota', pricingContext: payloadPricingContext(usage) });
-    return await quotaResourceUsageRepo.update(usageId, {
-      resourceType: resource.resourceType,
-      selectedPriceId: currentPrice.id,
-      priceSnapshot: snapshotPrice(currentPrice),
-      calculatedCost: calculateUsageCost(usage.quantityPerUnit, usage.lossRate, currentPrice.unitPrice),
-      updatedAt: new Date().toISOString(),
+    return transactRecords(async repos => {
+      const usage = await repos.quotaResourceUsageRepo.findById(usageId);
+      if (!usage) throw new Error('定额资源用量不存在');
+      const resource = await repos.resourceRepo.findById(usage.resourceId);
+      if (!resource) throw new Error('材料或设备已失效，无法刷新快照');
+      const context = payloadPricingContext(usage);
+      const currentPrice = selectUsableResourcePrice(resource, await repos.resourcePriceRepo.all(), context);
+      if (!currentPrice) throw new Error('当前材料或设备没有可用价格');
+      assertResourceAvailableForNewUse(resource);
+      assertPriceUsableForCosting(currentPrice, resource, { context: 'quota', pricingContext: context });
+      const updated = { ...usage, resourceType: resource.resourceType, selectedPriceId: currentPrice.id,
+        priceSnapshot: snapshotPrice(currentPrice), calculatedCost: calculateUsageCost(usage.quantityPerUnit, usage.lossRate, currentPrice.unitPrice),
+        updatedAt: new Date().toISOString() };
+      await repos.quotaResourceUsageRepo.upsert(updated);
+      return updated;
     });
   },
 
   async saveUsage(payload = {}) {
-    const quota = await quotaRepo.findById(payload.quotaItemId);
-    if (!quota) throw new Error('定额不存在');
-    const resource = await resourceRepo.findById(payload.resourceId);
-    if (!resource) throw new Error('材料或设备不存在');
-    assertResourceAvailableForNewUse(resource);
-    const quantityPerUnit = Number(payload.quantityPerUnit);
-    const lossRate = Number(payload.lossRate || 0);
-    if (!Number.isFinite(quantityPerUnit) || quantityPerUnit < 0) throw new Error('单位用量不能为负数');
-    if (!Number.isFinite(lossRate) || lossRate < 0) throw new Error('损耗率不能为负数');
-    const price = payload.selectedPriceId
-      ? await resourcePriceRepo.findById(payload.selectedPriceId)
-      : await resourcePriceService.getCurrentPrice(payload.resourceId, payload.pricingContext || {});
-    if (!price || price.resourceId !== payload.resourceId) throw new Error('所选价格不存在或不属于当前材料/设备');
-    assertPriceUsableForCosting(price, resource, { context: 'quota', pricingContext: payload.pricingContext || {} });
-    const priceSnapshot = snapshotPrice(price);
-    const usage = {
-      id: payload.id || uid(),
-      quotaItemId: payload.quotaItemId,
-      resourceId: payload.resourceId,
-      resourceType: resource.resourceType,
-      quantityPerUnit,
-      lossRate,
-      selectedPriceId: price.id,
-      priceSnapshot,
-      calculatedCost: calculateUsageCost(quantityPerUnit, lossRate, priceSnapshot.unitPrice),
-      updatedAt: new Date().toISOString(),
-    };
-    return await quotaResourceUsageRepo.upsert(usage);
+    return transactRecords(async repos => {
+      const quota = await repos.quotaRepo.findById(payload.quotaItemId);
+      if (!quota) throw new Error('定额不存在');
+      const resource = await repos.resourceRepo.findById(payload.resourceId);
+      if (!resource) throw new Error('材料或设备不存在');
+      assertResourceAvailableForNewUse(resource);
+      const quantityPerUnit = Number(payload.quantityPerUnit);
+      const lossRate = Number(payload.lossRate || 0);
+      if (!Number.isFinite(quantityPerUnit) || quantityPerUnit < 0) throw new Error('单位用量不能为负数');
+      if (!Number.isFinite(lossRate) || lossRate < 0) throw new Error('损耗率不能为负数');
+      const price = payload.selectedPriceId
+        ? await repos.resourcePriceRepo.findById(payload.selectedPriceId)
+        : selectUsableResourcePrice(resource, await repos.resourcePriceRepo.all(), payloadPricingContext(payload));
+      if (!price || price.resourceId !== payload.resourceId) throw new Error('所选价格不存在或不属于当前材料/设备');
+      assertPriceUsableForCosting(price, resource, { context: 'quota', pricingContext: payload.pricingContext || {} });
+      const priceSnapshot = snapshotPrice(price);
+      const usage = {
+        id: payload.id || uid(),
+        quotaItemId: payload.quotaItemId,
+        resourceId: payload.resourceId,
+        resourceType: resource.resourceType,
+        quantityPerUnit,
+        lossRate,
+        pricingContext: { ...payload.pricingContext },
+        selectedPriceId: price.id,
+        priceSnapshot,
+        calculatedCost: calculateUsageCost(quantityPerUnit, lossRate, priceSnapshot.unitPrice),
+        updatedAt: new Date().toISOString(),
+      };
+      await repos.quotaResourceUsageRepo.upsert(usage);
+      return usage;
+    });
   },
 
   async calculateComposition(quotaItemId) {
     const quota = await quotaRepo.findById(quotaItemId);
     if (!quota) throw new Error('定额不存在');
     const usages = await quotaResourceUsageRepo.byQuota(quotaItemId);
-    const material = roundCost(usages.filter(item => item.resourceType === 'material').reduce((sum, item) => sum + Number(item.calculatedCost || 0), 0));
-    const equipment = roundCost(usages.filter(item => item.resourceType === 'equipment').reduce((sum, item) => sum + Number(item.calculatedCost || 0), 0));
-    return { material, equipment, total: roundCost(material + equipment) };
+    return sumUsages(usages);
   },
 
   async applyComposition(quotaItemId, { baseBreakdown } = {}) {
-    const quota = await quotaRepo.findById(quotaItemId);
-    if (!quota) throw new Error('定额不存在');
-    const composition = await this.calculateComposition(quotaItemId);
-    if (baseBreakdown != null) validateBaseBreakdown(baseBreakdown);
-    const breakdown = {
-      ...normalizeQuotaBreakdown(baseBreakdown ?? quota.breakdown),
-      材料: composition.material,
-      设备: composition.equipment,
-    };
-    return await quotaRepo.update(quotaItemId, {
-      breakdown,
-      useBreakdown: true,
-      priceTotal: roundCost(Object.values(breakdown).reduce((sum, value) => sum + Number(value || 0), 0)),
-      updatedAt: new Date().toISOString(),
+    return transactRecords(async repos => {
+      const quota = await repos.quotaRepo.findById(quotaItemId);
+      if (!quota) throw new Error('定额不存在');
+      const usages = (await repos.quotaResourceUsageRepo.all()).filter(row => row.quotaItemId === quotaItemId);
+      const composition = sumUsages(usages);
+      if (baseBreakdown != null) validateBaseBreakdown(baseBreakdown);
+      const breakdown = { ...normalizeQuotaBreakdown(baseBreakdown ?? quota.breakdown), 材料: composition.material, 设备: composition.equipment };
+      const priceTotal = roundCost(Object.values(breakdown).reduce((sum, value) => sum + value, 0));
+      const updated = { ...quota, breakdown, useBreakdown: true, breakdownOrigin: '资源组成', priceTotal,
+        priceStatus: quotaPriceStatus(priceTotal), priceMissing: false, updatedAt: new Date().toISOString() };
+      recordQuotaPrice(quota, updated, { kind: 'composition', reason: '应用材料和设备用量及价格快照' });
+      await repos.quotaRepo.upsert(updated);
+      return updated;
     });
   },
 };
+
+function sumUsages(usages) {
+  const material = roundCost(usages.filter(item => item.resourceType === 'material').reduce((sum, item) => sum + Number(item.calculatedCost || 0), 0));
+  const equipment = roundCost(usages.filter(item => item.resourceType === 'equipment').reduce((sum, item) => sum + Number(item.calculatedCost || 0), 0));
+  return { material, equipment, total: roundCost(material + equipment) };
+}
 
 function roundCost(value) {
   return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
@@ -133,7 +143,7 @@ function calculateUsageCost(quantityPerUnit, lossRate, unitPrice) {
 }
 
 function payloadPricingContext(value = {}) {
-  return value.pricingContext || { asOf: value.priceSnapshot?.validFrom || '' };
+  return { ...value.pricingContext, priceBasis: 'delivered' };
 }
 
 function snapshotPrice(price = {}) {

@@ -1,3 +1,4 @@
+import { QUOTA_COST_FIELDS } from '../utils/quotaBreakdown.js?v=6.15';
 // 导入目标的统一字段定义与值转换。
 
 const COMMON_NAME = ['项目名称', '清单名称', '工程名称', '名称', '项目内容', '工作内容描述'];
@@ -14,9 +15,9 @@ const SCHEMAS = {
     field('qty', '工程量', ['工程量', '工程数量', '数量', '定额工程量'], 'number'),
     field('unitPrice', '综合单价', ['综合单价', '单价'], 'money'),
     field('amount', '合价', ['合价', '金额', '总价'], 'money'),
-    field('labor', '人工费', ['人工费'], 'money'), field('material', '材料费', ['材料费'], 'money'),
-    field('machine', '机械费', ['机械费'], 'money'), field('management', '管理费', ['管理费'], 'money'),
-    field('profit', '利润', ['利润'], 'money'), field('taxRate', '税率', ['税率', '税率(%)'], 'percent'),
+    ...quotaCostFields(), field('unitBase', '计价基数', ['计价基数', '单位基数'], 'number'),
+    field('specialty', '专业', ['适用专业','专业'], 'text'),
+    field('taxRate', '税率', ['税率', '税率(%)'], 'percent'),
     field('note', '备注', ['备注', '说明'], 'text'),
   ]),
   project_boq: schema('project_boq', '项目工程量清单', [
@@ -46,6 +47,8 @@ const SCHEMAS = {
     field('source', '来源', ['来源'], 'text'), field('version', '版本', ['版本'], 'text'), field('note', '备注', ['备注', '说明'], 'text'),
   ]),
   quota: schema('quota', '常用定额', [
+    field('code', '定额编码', ['定额编码', '子目编码', '编码'], 'text'),
+    field('category', '分类', ['分类','定额分类'], 'text'),
     field('specialty', '专业', ['专业', '适用专业'], 'text', false, { inheritContext: true }),
     field('name', '清单名称', COMMON_NAME, 'text', true),
     field('feature', '项目特征', ['项目特征', '特征描述', '特征'], 'text'),
@@ -53,6 +56,13 @@ const SCHEMAS = {
     field('rule', '工程量计算规则', ['工程量计算规则', '计算规则'], 'text'),
     field('unit', '单位', COMMON_UNIT, 'unit'),
     field('priceTotal', '综合单价', ['综合单价', '清单单价', '单价'], 'money', false, { negativeContext: ['人工费', '材料费', '机械费'] }),
+    field('unitBase', '计价基数', ['计价基数','单位基数'], 'number'),
+    field('useBreakdown', '启用人材机拆分', ['启用人材机拆分','启用拆分'], 'text'),
+    ...quotaCostFields(),
+    field('tags', '关键词标签', ['关键词标签','关键词','标签'], 'text'),
+    field('source', '定额来源', ['定额来源','依据文件'], 'text'), field('applicableRegion', '适用地区', ['适用地区','地区'], 'text'),
+    field('edition', '定额版本', ['定额版本','定额版次','版次'], 'text'), field('priceNote', '调价依据', ['调价依据'], 'text'),
+    field('breakdownOrigin', '分项依据', ['分项依据'], 'text'),
   ]),
   material: resourceSchema('material', '材料'),
   equipment: resourceSchema('equipment', '设备'),
@@ -142,3 +152,7 @@ function resourceSchema(key, label) {
 
 function schema(key, label, fields) { return { key, label, fields }; }
 function field(key, label, aliases, kind, required = false, extra = {}) { return { key, label, aliases, kind, required, ...extra }; }
+
+function quotaCostFields() {
+  return Object.entries(QUOTA_COST_FIELDS).map(([key, label]) => field(key, label, [label, label.endsWith('费') ? label : label + '费'], 'money'));
+}

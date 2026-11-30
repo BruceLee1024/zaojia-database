@@ -126,7 +126,7 @@ export function selectCurrentResourcePrice(resource, prices = [], today = localD
 export function selectUsableResourcePrice(resource, prices = [], context = {}) {
   if (!resource) return null;
   const normalized = normalizePricingContext(context);
-  const candidates = prices.filter(price => price.resourceId === resource.id && isPriceEffective(price, normalized.asOf));
+  const candidates = prices.filter(price => price.resourceId === resource.id && (!context.priceBasis || price.priceBasis === context.priceBasis) && isPriceEffective(price, normalized.asOf));
   const projectScoped = normalized.projectId ? candidates.filter(price => price.projectId === normalized.projectId) : [];
   const projectCandidates = projectScoped.length ? projectScoped : candidates.filter(price => !price.projectId);
   const compatible = projectCandidates.filter(price => isPriceContextCompatible(price, normalized));

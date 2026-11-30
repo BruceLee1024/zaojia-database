@@ -1,7 +1,9 @@
 import { boqLibraryQuotaRelationRepo, boqLibraryRepo, quotaRepo } from '../data/repository.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
-import { quotaPriceStatus } from '../utils/costing.js?v=6.15';
+import { quotaPrice, quotaStatus, quotaUnitsPerLineUnit, recordQuotaPrice } from '../utils/quotaPricing.js?v=6.15';
+import { normalizeQuotaBreakdown, QUOTA_COST_FIELDS } from '../utils/quotaBreakdown.js?v=6.15';
+import { finiteAmount, quotaPriceStatus } from '../utils/costing.js?v=6.15';
 import { normalizeLibraryItem } from './boqLibraryService.js?v=6.15&build=20261127r1';
 import { normalizeQuotaRelation, parseQuotaUnit, quotaSnapshot } from './boqQuotaRelationService.js?v=6.15';
 
@@ -30,7 +32,7 @@ export function groupBundleRows(rows = []) {
       if (row.importable !== false) {
         if (current) current.children.push(row);
         else orphans.push(row);
-      }
+      } else if (current) current.hasInvalidChild = true;
     } else {
       current = null;
     }
@@ -38,7 +40,7 @@ export function groupBundleRows(rows = []) {
   return { groups, orphans };
 }
 
-export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表格导入', updateQuotaPrices = false, choices = {}, repos = { boqLibraryRepo, quotaRepo, boqLibraryQuotaRelationRepo } } = {}) {
+export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表格导入', updateQuotaPrices = false, batchId = '', choices = {}, repos = { boqLibraryRepo, quotaRepo, boqLibraryQuotaRelationRepo } } = {}) {
   const grouped = groupBundleRows(rows);
   if (grouped.orphans.length) throw new Error(`${grouped.orphans.length} 条定额上方没有可关联的清单`);
   if (!grouped.groups.length) throw new Error('没有识别到“层级=清单”的数据行');
@@ -62,13 +64,13 @@ export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表�
       const parent = resolveImportMatch(libraries.filter(item => libraryIdentity(item) === libraryIdentity(candidate)), choices[raw.id]);
       const children = group.children.map(child => resolveImportMatch(bundleQuotaMatches(quotas, child), choices[child.id]));
       const matches = [parent, ...children];
-      if (matches.some(match => match.status)) {
+      if (group.hasInvalidChild || matches.some(match => match.status)) {
         [raw, ...group.children].forEach((row, index) => {
           const match = matches[index];
           const status = match.status || 'skipped';
           result[status === 'conflict' ? 'failed' : 'skipped']++;
           result.rows.push({ index: rowIndex.get(row), status, alternatives: match.alternatives, targetId: match.existing?.id,
-            issues: [{ severity: status === 'conflict' ? 'error' : 'warning', message: match.message || '同组记录未确认，保留原套用关系' }] });
+            issues: [{ severity: status === 'conflict' ? 'error' : 'warning', message: match.message || (group.hasInvalidChild ? '同组定额有无效行，保留原套用关系' : '同组记录未确认，保留原套用关系') }] });
         });
         return;
       }
@@ -92,35 +94,49 @@ export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表�
         changes, alternatives: parent.alternatives, oldRelations: replacedRelations.map(item => ({ id: item.id, name: item.quotaSnapshot?.name || item.quotaItemId, quantity: item.quantityValue })),
         children: group.children.map(child => child.sourceRowNumber) });
       const nextRelations = group.children.map((child, index) => {
-        const parsedUnit = parseQuotaUnit(child.unit);
         let quota = children[index].existing || bundleQuotaMatches(quotas, child)[0];
+        const sourceNameAndRow = { sourceName, batchId, sheetName: child.sheetName || '', rowNumber: child.sourceRowNumber || 0 };
+        const oldPrice = quota ? quotaPrice(quota) : null;
+        const provided = child.unitPriceProvided ?? (finiteAmount(child.unitPrice) !== null);
+        const price = provided ? Number(child.unitPrice) : oldPrice ?? 0;
+        const status = provided ? quotaPriceStatus(price) : quota ? quotaStatus(quota) : 'missing';
+        const sourceParts = child.breakdown ?? Object.fromEntries(Object.entries(QUOTA_COST_FIELDS)
+          .filter(([key]) => finiteAmount(child[key]) !== null).map(([key, label]) => [label, Number(child[key])]));
+        const breakdown = normalizeQuotaBreakdown({ ...quota?.breakdown, ...sourceParts });
         const quotaAction = !quota ? 'created' : updateQuotaPrices ? 'updated' : 'reused';
-        const oldPrice = quota?.priceTotal ?? null;
-        const breakdown = { 人工: Number(child.labor || 0), 材料: Number(child.material || 0), 设备: 0, 机械: Number(child.machine || 0), 管理费: Number(child.management || 0), 利润: Number(child.profit || 0), 风险: 0 };
-        if (!quota) {
-          quota = {
-            id: uid(), code: child.code || '', category: categoryGuess(child.name), name: child.name, feature: child.feature || '',
-            unit: child.unit || '', ...parsedUnit, priceTotal: Number(child.unitPrice || 0), priceStatus: quotaPriceStatus(child.unitPrice, child.unitPriceProvided !== false),
-            breakdown, useBreakdown: false, tags: [], source: sourceName, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
-          };
-          quotas.push(quota);
-          result.quotaAdded++;
-        } else if (updateQuotaPrices) {
-          Object.assign(quota, { code: child.code || quota.code || '', name: child.name || quota.name, feature: child.feature || quota.feature || '', unit: child.unit || quota.unit, ...parsedUnit, priceTotal: Number(child.unitPrice || 0), priceStatus: quotaPriceStatus(child.unitPrice, child.unitPriceProvided !== false), breakdown, updatedAt: new Date().toISOString() });
-          result.quotaUpdated++;
-        } else if (Number(quota.priceTotal || 0) !== Number(child.unitPrice || 0)) {
-          result.warnings.push(`${child.code || child.name} 的来源价格与定额库不同，已保留在清单套用快照中。`);
+        let changes = [];
+        const sameCodeVariant = !quota && child.code && quotas.some(q => sameCode(q.code, child.code));
+        if (sameCodeVariant) result.warnings.push(`${child.code} 的规格或计价单位不同，将单独建项（第 ${child.sourceRowNumber} 行）。`);
+        if (!quota || updateQuotaPrices) {
+          const old = quota;
+          quota = { ...old, id: old?.id || uid(), name: child.name, code: child.code || old?.code || '',
+            category: old?.category || categoryGuess(child.name), specialty: child.specialty || old?.specialty || '',
+            feature: child.feature || old?.feature || '', unit: child.unit, ...parseQuotaUnit(child.unit),
+            priceTotal: price, priceStatus: status, priceMissing: status === 'missing', breakdown,
+            useBreakdown: old?.useBreakdown ?? Object.keys(sourceParts).length > 0, tags: old?.tags || [],
+            lastImport: sourceNameAndRow, updatedAt: new Date().toISOString() };
+          recordQuotaPrice(old, quota, { kind: 'import', ...sourceNameAndRow });
+          changes = importFieldChanges(old, quota);
+          if (old) { Object.assign(old, quota); result.quotaUpdated++; }
+          else { quotas.push(quota); result.quotaAdded++; }
+        } else if (provided && oldPrice !== price) {
+          result.warnings.push(`${child.code || child.name} 的来源单价与库价不同，本次套用使用来源价。`);
         }
         const parentQty = Number(raw.qty || 0);
-        const childQty = Number(child.qty || 0);
-        const quantityValue = parentQty > 0 && childQty !== 0 ? childQty / parentQty : (parsedUnit.unitBase ? 1 / parsedUnit.unitBase : 1);
+        const childQty = finiteAmount(child.qty);
+        const ratio = quotaUnitsPerLineUnit(raw.unit, child.unit);
+        const suppliedQty = child.qtyProvided ?? childQty !== null;
+        const quantityValue = parentQty > 0 && suppliedQty ? childQty / parentQty : ratio ?? 0;
+        const snapshot = quotaSnapshot(quota, { unit: child.unit, priceTotal: price, priceProvided: status !== 'missing', breakdown, lastImport: sourceNameAndRow });
         const relation = normalizeQuotaRelation({
           quotaItemId: quota.id, quantityBasis: 'per_unit', quantityValue, adjustmentFactor: 1,
-          quotaSnapshot: quotaSnapshot(quota, { priceTotal: child.unitPrice, breakdown }),
-          sourceQty: child.qty, sourceUnitPrice: child.unitPrice, sourceAmount: child.amount,
-          source: { sourceName, sheetName: child.sheetName || '', rowNumber: child.sourceRowNumber || 0, parentRowNumber: raw.sourceRowNumber || 0, relationMethod: 'explicit_level', confidence: 'high' },
+          quantityStatus: (parentQty > 0 && suppliedQty) || ratio !== null ? 'confirmed' : 'needs_review',
+          quotaSnapshot: snapshot, sourceQty: suppliedQty ? childQty : null, sourceUnitPrice: provided ? price : null, sourceAmount: child.amount,
+          source: { ...sourceNameAndRow, parentRowNumber: raw.sourceRowNumber || 0, relationMethod: 'explicit_level', confidence: 'high' },
         }, { ownerId: library.id, order: index });
         result.rows.push({ index: rowIndex.get(child), status: 'created', alternatives: children[index].alternatives, quotaAction, oldPrice, newPrice: quota.priceTotal,
+          changes, basis: { unit: snapshot.unit, feature: snapshot.feature, price, priceStatus: status, breakdown },
+          issues: sameCodeVariant ? [{ severity: 'warning', message: '同编码的定额规格或计价单位不同，本行单独建项' }] : [],
           targetType: 'quota', targetId: quota.id, relationId: relation.id, parentRowNumber: raw.sourceRowNumber });
         return relation;
       });
@@ -145,8 +161,14 @@ export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表�
 }
 
 function bundleQuotaMatches(quotas, child) {
-  const code = String(child.code || '').trim().toLowerCase();
-  if (code) return quotas.filter(item => String(item.code || '').trim().toLowerCase() === code);
-  const identity = quotaIdentity(child);
-  return quotas.filter(item => quotaIdentity(item) === identity);
+  return quotas.filter(item => {
+    if (child.code && !sameCode(item.code, child.code)) return false;
+    const source = { ...child, specialty: child.specialty || item.specialty,
+      feature: child.feature || (child.code ? item.feature : '') };
+    return quotaIdentity(item) === quotaIdentity(source);
+  });
+}
+
+function sameCode(a, b) {
+  return String(a || '').trim().normalize('NFKC').toLowerCase() === String(b || '').trim().normalize('NFKC').toLowerCase();
 }

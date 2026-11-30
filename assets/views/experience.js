@@ -1,6 +1,6 @@
 // 复盘笔记与个人经验库
 import { projectRepo, boqRepo, versionRepo, experienceSessionRepo } from '../data/repository.js?v=6.15';
-import { hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { lineMissingPrice } from '../utils/quotaPricing.js?v=6.15';
 import { experienceService } from '../services/experienceService.js?v=6.15';
 import { indicatorService } from '../services/indicatorService.js?v=6.15';
 import { esc, fmt, openModal, closeModal, toast, scopedDom } from '../utils/dom.js?v=6.15';
@@ -151,7 +151,7 @@ function buildReviewProjectRows(projects, boq, versions, sessions, cards) {
     const projectSessions = sessions.filter(session => session.projectId === project.id);
     const pending = projectSessions.some(session => session.status !== 'confirmed');
     const confirmed = cards.some(card => card.projectId === project.id && card.reviewStatus === 'confirmed');
-    const missing = lines.filter(line => hasMissingPrice(line.unitPrice)).length;
+    const missing = lines.filter(lineMissingPrice).length;
     const latestSession = projectSessions.slice().sort(byUpdatedDesc)[0];
     return {
       project,
@@ -285,7 +285,7 @@ function buildReviewEvidence(session, project, lines, versions, questionId = 'qu
   const list = [];
   const prefix = `${session.id}-${questionId}`;
   versions.slice(0, 3).forEach(v => list.push({ id: `${prefix}-version-${v.id}`, title: v.name || v.versionName || '报价版本', source: '报价版本', value: fmt(v.totalCost || v.amount || project?.totalCost || 0), date: v.createdAt || v.updatedAt }));
-  const missing = lines.filter(line => hasMissingPrice(line.unitPrice));
+  const missing = lines.filter(lineMissingPrice);
   if (missing.length) list.push({ id: `${prefix}-risk-missing-price`, title: `${missing.length} 条清单缺少单价`, source: '工程量风险', value: '待补充', risk: true });
   const zero = lines.filter(line => !(Number(line.qty) > 0));
   if (zero.length) list.push({ id: `${prefix}-risk-zero-qty`, title: `${zero.length} 条工程量需要检查`, source: '工程量风险', value: '需检查', risk: true });

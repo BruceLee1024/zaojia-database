@@ -1,6 +1,8 @@
 import { esc, fmtMoney } from '../utils/dom.js?v=6.15';
 import { normalizeQuotaBreakdown, QUOTA_BREAKDOWN_KEYS } from '../utils/quotaBreakdown.js?v=6.15';
 
+import { finiteAmount } from '../utils/costing.js?v=6.15';
+
 export const BREAKDOWN_KEYS = QUOTA_BREAKDOWN_KEYS;
 
 export function compositionPanelShell(quota = {}) {
@@ -43,7 +45,7 @@ export function buildCompositionPreview(quota = {}, usages = []) {
     .filter(usage => usage.resourceType === 'equipment')
     .reduce((sum, usage) => sum + finiteNumber(usage.calculatedCost), 0));
   const newBreakdown = { ...oldBreakdown, 材料: material, 设备: equipment };
-  const oldTotal = sumBreakdown(oldBreakdown);
+  const oldTotal = finiteAmount(quota.priceTotal) ?? sumBreakdown(oldBreakdown);
   const newTotal = sumBreakdown(newBreakdown);
   const hasInstalledComposite = usages.some(usage => usage.resourceType === 'equipment' && usage.priceSnapshot?.priceBasis === 'installed_composite');
   const warnings = [];

@@ -9,7 +9,7 @@ import { getAIConfig } from '../services/aiService.js?v=6.15';
 import { openReview } from './experience.js?v=6.15';
 import { fmtMoney, esc, openModal, closeModal, toast, scopedDom } from '../utils/dom.js?v=6.15';
 import { exportBOQExcel } from '../data/excel.js?v=6.15';
-import { calculateAmount, hasMissingPrice, storedLineAmount } from '../utils/costing.js?v=6.15';
+import { calculateAmount, storedLineAmount } from '../utils/costing.js?v=6.15';
 import { lineMissingPrice, quotaPrice, quotaStatus, quotaUnitsPerLineUnit } from '../utils/quotaPricing.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { archiveEligibility, archiveBlockerText } from '../services/projectWorkflow.js?v=6.15';
@@ -53,6 +53,8 @@ export async function render(workspace = document.getElementById('workspace')) {
   boqState.currency = proj.currency || 'CNY';
   window.__app.state.currentProjectId = proj.id;
   const routeParams = window.__app.state.routeParams || {};
+  const requestedVersionId = routeParams.projectId === proj.id && routeParams.versionId;
+  if (requestedVersionId) boqState.workspaceTab = 'versions';
   const focusImportRow = routeParams.resetFilters && routeParams.activeId && proj.id === routeParams.projectId;
   if (focusImportRow) {
     Object.assign(boqState, { keyword: '', riskStatus: '', priceStatus: '', treeGroup: '', treeKeyword: '', workspaceTab: 'boq', detailCollapsed: false });
@@ -174,6 +176,12 @@ export async function render(workspace = document.getElementById('workspace')) {
   }));
   if (boqState.workspaceTab !== 'boq') {
     bindBoqWorkspacePanelActions(proj, workbench);
+    if (requestedVersionId && !workspace.isInvalidated) {
+      delete routeParams.versionId;
+      const version = versions.find(item => item.id === requestedVersionId);
+      if (version) viewVersion(version, proj.id);
+      else toast('该报价版本已删除', 'error');
+    }
     return;
   }
   document.getElementById('treeKw')?.addEventListener('input', e => {
@@ -1053,7 +1061,7 @@ function detailPanel(line, recommendations = [], librarySource = null, quotaRela
           </div>
         </section>
         <section data-detail-pane="relation" class="detail-pane ${activeTab === 'relation' ? '' : 'hidden'} bg-white border border-slate-200 rounded-xl p-4">
-          ${line.lineType === 'other_charge' ? `<div class="rounded border border-teal-200 bg-teal-50 px-3 py-3 text-sm text-teal-800"><div class="font-medium">其他项目费无需匹配定额</div><div class="mt-1 text-xs">该行以 Excel 汇总金额为报价依据，内部成本可在“成本测算”中单独复核。</div></div>` : `<div class="mb-3 flex items-center justify-between"><div><div class="font-medium text-slate-800">定额与资源关联</div><div class="mt-1 text-xs text-slate-500">项目内保存独立用量和价格快照，不随定额库自动变价。</div></div>${quotaRelations.length || line.quotaItemId ? `<span class="badge badge-green">${quotaRelations.length || 1} 条定额</span>` : '<span class="badge badge-yellow">未匹配</span>'}</div>${projectQuotaRelationsHtml(quotaRelations)}${renderBoqResourceReference(buildBoqResourceViewModel(line))}<div class="mt-3 grid grid-cols-1 gap-2">${recommendations.length ? recommendations.map(item => `<button data-replace-quota="${item.id}" data-cross-specialty="${item.specialtyMatch === 'cross' ? 'true' : ''}" class="rounded border ${item.specialtyMatch === 'cross' ? 'border-amber-300 bg-amber-50' : 'border-slate-200 bg-slate-50'} px-3 py-2 text-left hover:border-teal-200 hover:bg-teal-50"><div class="truncate font-medium text-slate-800">${esc(item.name || '')}</div><div class="mt-1 flex justify-between text-xs text-slate-500"><span>${esc(item.unit || '-')} · ${esc(specialtyMatchLabel(item, item.requestedSpecialty))} · 匹配 ${Number(item.score || 0).toFixed(1)}</span><span>${quotaStatus(item) === 'missing' ? '缺单价' : money(item.priceTotal)}</span></div></button>`).join('') : '<div class="rounded border border-dashed border-slate-200 py-5 text-center text-sm text-slate-400">暂无相似定额</div>'}</div>`}
+          ${line.lineType === 'other_charge' ? `<div class="rounded border border-teal-200 bg-teal-50 px-3 py-3 text-sm text-teal-800"><div class="font-medium">其他项目费无需匹配定额</div><div class="mt-1 text-xs">该行以 Excel 汇总金额为报价依据，内部成本可在“成本测算”中单独复核。</div></div>` : `<div class="mb-3 flex items-center justify-between"><div><div class="font-medium text-slate-800">定额与资源关联</div><div class="mt-1 text-xs text-slate-500">项目内保存独立用量和价格快照，不随定额库自动变价。</div></div>${quotaRelations.length || line.quotaItemId ? `<span class="badge badge-green">${quotaRelations.length || 1} 条定额</span>` : '<span class="badge badge-yellow">未匹配</span>'}</div>${projectQuotaRelationsHtml(quotaRelations)}${renderBoqResourceReference(buildBoqResourceViewModel(line))}<div class="mt-3 grid grid-cols-1 gap-2">${recommendations.length ? recommendations.map(item => `<button data-replace-quota="${item.id}" data-cross-specialty="${item.specialtyMatch === 'cross' ? 'true' : ''}" class="rounded border ${item.specialtyMatch === 'cross' ? 'border-amber-300 bg-amber-50' : 'border-slate-200 bg-slate-50'} px-3 py-2 text-left hover:border-teal-200 hover:bg-teal-50"><div class="truncate font-medium text-slate-800">${esc(item.name || '')}</div><div class="mt-1 flex justify-between text-xs text-slate-500"><span>${esc(item.unit || '-')} · ${esc(specialtyMatchLabel(item, item.requestedSpecialty))} · 匹配 ${Number(item.score || 0).toFixed(1)}</span><span>${quotaStatus(item) === 'missing' ? '缺单价' : money(quotaPrice(item))}</span></div></button>`).join('') : '<div class="rounded border border-dashed border-slate-200 py-5 text-center text-sm text-slate-400">暂无相似定额</div>'}</div>`}
         </section>
       </div>
     </div>

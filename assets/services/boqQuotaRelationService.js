@@ -19,18 +19,21 @@ export function quotaSnapshot(quota = {}, overrides = {}) {
     id: quota.id || '', code: String(overrides.code ?? quota.code ?? '').trim(),
     name: String(overrides.name ?? quota.name ?? '').trim(), feature: String(overrides.feature ?? quota.feature ?? '').trim(),
     unit: String(overrides.unit ?? quota.unit ?? '').trim(), ...parsed, currency: quota.currency || 'CNY',
+    source: quota.source || '', edition: quota.edition || '', applicableRegion: quota.applicableRegion || '',
+    priceNote: quota.priceNote || '', lastImport: structuredCloneSafe(overrides.lastImport ?? quota.lastImport ?? null),
     priceTotal: price, breakdown: structuredCloneSafe(overrides.breakdown ?? quota.breakdown ?? {}),
     priceStatus: overrides.priceProvided === undefined && overrides.priceTotal === undefined ? quotaStatus(quota) : quotaPriceStatus(price, overrides.priceProvided ?? true), updatedAt: quota.updatedAt || '',
   };
 }
 
 export function normalizeQuotaRelation(relation = {}, { scope = 'library', ownerId = '', projectId = '', order = 0 } = {}) {
-  const snapshot = quotaSnapshot(relation.quotaSnapshot || {}, {
+  const saved = relation.quotaSnapshot || {};
+  const priceTotal = saved.priceTotal ?? relation.sourceUnitPrice ?? relation.priceTotal;
+  const snapshot = quotaSnapshot(saved, {
     code: relation.quotaSnapshot?.code ?? relation.code,
     name: relation.quotaSnapshot?.name ?? relation.name,
     unit: relation.quotaSnapshot?.unit ?? relation.unit,
-    priceTotal: relation.quotaSnapshot?.priceTotal ?? relation.sourceUnitPrice ?? relation.priceTotal,
-    priceProvided: relation.quotaSnapshot?.priceStatus !== 'missing',
+    priceTotal, priceProvided: quotaStatus({ ...saved, priceTotal }) !== 'missing',
   });
   return {
     ...relation,
@@ -71,7 +74,9 @@ export function calculateQuotaRelations(relations = [], boqQty = 0) {
     QUOTA_BREAKDOWN_KEYS.forEach(key => { sum[key] = Number(sum[key] || 0) + Number(row.contributionBreakdown?.[key] || 0); });
     return sum;
   }, {}));
-  return { rows, unitPrice: parentQty ? roundMoney(rawUnitPrice) : 0, amount: rows.reduce((sum, row) => sum + row.amount, 0), breakdown, calculable: parentQty > 0 };
+  const unitPrice = parentQty ? roundMoney(rawUnitPrice) : 0;
+  const priced = parentQty > 0 && rows.length > 0 && rows.every(row => quotaStatus(row.quotaSnapshot) !== 'missing');
+  return { rows, unitPrice, priceStatus: quotaPriceStatus(unitPrice, priced), amount: rows.reduce((sum, row) => sum + row.amount, 0), breakdown, calculable: parentQty > 0 };
 }
 
 export const boqQuotaRelationService = {

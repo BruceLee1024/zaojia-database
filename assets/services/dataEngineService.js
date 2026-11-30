@@ -1,3 +1,4 @@
+import { lineMissingPrice } from '../utils/quotaPricing.js?v=6.15';
 // 本地数据引擎：把导入、版本、归档项目沉淀为可追溯样本
 import {
   projectRepo,
@@ -9,7 +10,7 @@ import {
   dataQualityReportRepo,
 } from '../data/repository.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
-import { finiteAmount, storedLineAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { finiteAmount, storedLineAmount } from '../utils/costing.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { indicatorService } from './indicatorService.js?v=6.15';
 
@@ -98,7 +99,7 @@ export const dataEngineService = {
       duplicateKeys.set(key, (duplicateKeys.get(key) || 0) + 1);
     });
     const issues = [];
-    const missingPrice = lines.filter(line => hasMissingPrice(line.unitPrice));
+    const missingPrice = lines.filter(lineMissingPrice);
     const zeroQty = lines.filter(line => !(Number(line.qty) > 0));
     const unmatchedQuota = lines.filter(line => line.lineType !== 'other_charge' && !line.quotaItemId);
     const duplicates = lines.filter(line => duplicateKeys.get([line.code, line.name, line.feature, line.unit].map(v => String(v || '').trim()).join('|')) > 1);
@@ -256,7 +257,7 @@ function makeProjectFact(source, meta) {
       name: source.name || '',
       totalCost,
       lineCount: lines.length || source.lineCount || 0,
-      missingPriceCount: lines.filter(line => hasMissingPrice(line.unitPrice)).length || source.missingPriceCount || 0,
+      missingPriceCount: lines.length ? lines.filter(lineMissingPrice).length : source.missingPriceCount || 0,
     },
     quality: qualityForProject(totalCost, lines),
     createdAt: new Date().toISOString(),
@@ -330,11 +331,11 @@ function categoryFacts(lines, meta) {
 
 function qualityForLine(line) {
   const issues = [];
-  if (hasMissingPrice(line.unitPrice)) issues.push('missing_price');
+  if (lineMissingPrice(line)) issues.push('missing_price');
   if (!(Number(line.qty) > 0)) issues.push('zero_qty');
   if (line.lineType !== 'other_charge' && !line.quotaItemId) issues.push('unmatched_quota');
   const score = scoreQuality(1, {
-    missingPrice: hasMissingPrice(line.unitPrice) ? 1 : 0,
+    missingPrice: lineMissingPrice(line) ? 1 : 0,
     zeroQty: !(Number(line.qty) > 0) ? 1 : 0,
     unmatchedQuota: line.lineType === 'other_charge' || line.quotaItemId ? 0 : 1,
     duplicateLines: 0,
@@ -342,7 +343,7 @@ function qualityForLine(line) {
   return {
     level: issues.includes('missing_price') ? '低可信' : issues.length ? '需复核' : '可用',
     score,
-    missingPrice: hasMissingPrice(line.unitPrice),
+    missingPrice: lineMissingPrice(line),
     matchConfidence: line.quotaItemId ? 1 : 0,
     issues,
   };
@@ -351,8 +352,8 @@ function qualityForLine(line) {
 function qualityForProject(totalCost, lines) {
   const issues = [];
   if (!(Number(totalCost) > 0)) issues.push('zero_total');
-  if (lines.some(line => hasMissingPrice(line.unitPrice))) issues.push('missing_price');
-  return { level: issues.length ? '低可信' : '可用', score: scoreQuality(lines.length, { missingPrice: lines.filter(line => hasMissingPrice(line.unitPrice)).length, zeroTotal: !(Number(totalCost) > 0) }), issues };
+  if (lines.some(lineMissingPrice)) issues.push('missing_price');
+  return { level: issues.length ? '低可信' : '可用', score: scoreQuality(lines.length, { missingPrice: lines.filter(lineMissingPrice).length, zeroTotal: !(Number(totalCost) > 0) }), issues };
 }
 
 async function replaceFacts(facts, sourceType, sourceId) {

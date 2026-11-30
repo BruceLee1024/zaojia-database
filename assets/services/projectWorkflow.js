@@ -1,5 +1,5 @@
 // 项目工作流规则：项目页、清单页和服务层共用
-import { hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { lineMissingPrice } from '../utils/quotaPricing.js?v=6.15';
 
 export const ARCHIVE_BLOCKERS = {
   no_lines: {
@@ -30,7 +30,7 @@ export const ARCHIVE_BLOCKERS = {
 
 export function archiveEligibility(project, lines = [], versions = []) {
   const blockers = [];
-  const missing = lines.filter(line => hasMissingPrice(line.unitPrice)).length;
+  const missing = lines.filter(lineMissingPrice).length;
   const zeroQty = lines.filter(line => !(Number(line.qty) > 0)).length;
 
   if (!lines.length) blockers.push({ ...ARCHIVE_BLOCKERS.no_lines, count: 0 });

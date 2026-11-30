@@ -197,7 +197,7 @@ async function testRouteRenderersAcceptWorkspace() {
   const contracts = {
     dashboard: [/bindResourceHealthActions\([^;]*workspace\)/, /drawCharts\([^;]*workspace\)/],
     importer: [/exposeImporterActions\(workspace\)/, /bindUploadEvents\(workspace\)/],
-    quota: [/await renderList\(workspace\)/, /scopedDom\(workspace\)/],
+    quota: [/await renderList\(workspace(?:, allRows)?\)/, /scopedDom\(workspace\)/],
     projects: [/const document = scopedDom\(workspace\)/],
     boq: [/const document = scopedDom\(workspace\)/],
     costEstimation: [/const document = scopedDom\(workspace\)/],

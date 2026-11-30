@@ -9,7 +9,8 @@ import {
 } from '../data/repository.js?v=6.15';
 import { getAIConfig } from './aiService.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
-import { storedLineAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { storedLineAmount } from '../utils/costing.js?v=6.15';
+import { lineMissingPrice } from '../utils/quotaPricing.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 
 const DEFAULT_QUESTIONS = [
@@ -313,7 +314,7 @@ async function confirmSessionCard(sessionId, patch, answers) {
 
 function buildContext(project, lines = [], version = null, reports = []) {
   const totalCost = version ? Number(version.totalCost || 0) : lines.reduce((s, line) => s + storedLineAmount(line), 0);
-  const missing = lines.filter(line => hasMissingPrice(line.unitPrice));
+  const missing = lines.filter(lineMissingPrice);
   const zeroQty = lines.filter(line => !(Number(line.qty) > 0));
   const factorRisk = lines.filter(line => Number(line.factor || 1) > 1.2 || Number(line.factor || 1) < 0.8);
   const unmatched = lines.filter(line => !line.quotaItemId);

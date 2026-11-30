@@ -1,3 +1,4 @@
+import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { buildImportColumnMapping } from './importMappingService.js?v=6.15&build=20261127r1';
 import { getImportSchema, normalizeImportNumber, normalizeImportValue } from './importSchemaService.js?v=6.15&build=20261127r1';
 import { boqService } from './boqService.js?v=6.15';
@@ -9,7 +10,8 @@ import { getDataProfile } from '../data/storage.js?v=6.15';
 import { commitBatch, recoverBatch } from './importBatchService.js?v=6.15';
 import { groupBundleRows, importBoqQuotaBundle, normalizeBundleLayer } from './boqQuotaBundleImportService.js?v=6.15&build=20261127r1';
 import { calculateAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
-import { categoryGuess } from '../utils/stats.js?v=6.15';
+import { QUOTA_COST_FIELDS } from '../utils/quotaBreakdown.js?v=6.15';
+import { parseQuotaUnit } from '../utils/quotaPricing.js?v=6.15';
 
 import { quotaIdentity, libraryIdentity } from './importIdentity.js?v=6.15';
 
@@ -83,14 +85,15 @@ export function analyzeImport(regions = [], {
       const provided = {};
       schema.fields.forEach(field => {
         const state = fieldState[field.key];
-        if (resourceImport && state.sourceType === 'none') return;
+        if ((resourceImport || targetType === 'quota' || bundleImport) && state.sourceType === 'none') return;
         let raw = state.sourceType === 'fixed' ? state.fixedValue : state.source ? sourceRow.values[state.source] : '';
         if (field.inheritContext && (raw === '' || raw === null || raw === undefined)) raw = inheritedContext[field.key] ?? '';
         provided[field.key] = resourceImport && field.key === 'unitPrice'
           ? hasResourceImportPrice(raw)
           : raw !== '' && raw !== null && raw !== undefined;
+        if ((targetType === 'quota' || bundleImport) && !provided[field.key]) return;
         const input = resourceImport && field.key === 'taxRate' ? String(raw ?? '') : raw;
-        values[field.key] = targetType === 'project_boq' && field.key === 'amount'
+        values[field.key] = (targetType === 'project_boq' && field.key === 'amount') || ((targetType === 'quota' || bundleImport) && ['number','money'].includes(field.kind))
           ? normalizeImportNumber(input, { fallback: null })
           : normalizeImportValue(input, field.kind);
       });
@@ -224,13 +227,13 @@ export async function planImport(input, options = {}) {
   const sourceName = String(options.sourceName || '表格导入');
   const batchId = options.batchId;
   const updateExisting = preview.targetType === 'boq_quota_bundle' ? options.updateExisting === true : options.updateExisting !== false;
-  const domainOptions = { repos, choices: options.choices || {}, updateExisting };
+  const domainOptions = { repos, choices: options.choices || {}, updateExisting, sourceName, batchId };
   let domainResult = { rows: [], success: 0 };
   const warnings = [];
   if (validRows.length) {
     switch (preview.targetType) {
       case 'boq_quota_bundle':
-        domainResult = await importBoqQuotaBundle(bundleDomainRows(preview.rows), { sourceName, repos, choices: domainOptions.choices, updateQuotaPrices: updateExisting });
+        domainResult = await importBoqQuotaBundle(bundleDomainRows(preview.rows), { ...domainOptions, updateQuotaPrices: updateExisting });
         break;
       case 'project_boq':
         if (!options.projectId) throw new Error('请选择导入项目');
@@ -257,7 +260,8 @@ export async function planImport(input, options = {}) {
   const rows = mergeCommitRows(preview.rows, domainResult, preview.targetType);
   const committed = rows.filter(row => ['created', 'updated'].includes(row.status) || row.priceStatus === 'created').length;
   const pending = resource ? rows.filter(row => row.priceStatus === 'pending').length
-    : preview.rows.filter(row => row.importable && ['project_boq', 'quota'].includes(preview.targetType) && row.data.priceMissing).length;
+    : preview.targetType === 'quota' ? domainResult.missingPrice || 0
+    : preview.rows.filter(row => row.importable && preview.targetType === 'project_boq' && row.data.priceMissing).length;
   const counts = { ...preview.counts, total: rows.length, committed, invalid: rows.length - validRows.length,
     attempted: validRows.length, notWritten: rows.length - committed, pending,
     added: rows.filter(row => row.status === 'created').length,
@@ -338,11 +342,23 @@ export function mergeCommitRows(previewRows = [], domainResult = {}, targetType 
 }
 
 function normalizeTargetRow(values, targetType, amountRule, context = {}) {
+  if (targetType === 'quota' || targetType === 'boq_quota_bundle') {
+    const breakdown = {};
+    for (const [key, label] of Object.entries(QUOTA_COST_FIELDS)) {
+      if (context.provided[key]) breakdown[label] = values[key];
+    }
+    values = { ...values, breakdown };
+    const parsed = parseQuotaUnit(values.unit);
+    if (values.unitBase > 0 && parsed.unitBase === 1 && values.unitBase !== 1) values.unit = String(values.unitBase) + parsed.normalizedUnit;
+    const conflictingBase = parsed.unitBase !== 1 && parsed.unitBase !== values.unitBase;
+    if (!parsed.unitBase || (context.provided.unitBase && (!(values.unitBase > 0) || !parsed.normalizedUnit || conflictingBase))) values.invalidUnitBase = true;
+    if (Object.entries(QUOTA_COST_FIELDS).some(([key]) => context.provided[key] && values[key] === null)) values.invalidBreakdown = true;
+  }
   if (targetType === 'boq_quota_bundle') {
     return {
       ...values, layer: values.layer || '', rowKind: normalizeBundleLayer(values.layer), qty: Number(values.qty || 0),
       unitPrice: Number(values.unitPrice || 0), amount: Number(values.amount || 0),
-      unitPriceProvided: Boolean(context.provided?.unitPrice),
+      qtyProvided: Boolean(context.provided?.qty), unitPriceProvided: Boolean(context.provided?.unitPrice), invalidUnitPrice: context.provided?.unitPrice && values.unitPrice === null,
     };
   }
   if (targetType === 'project_boq') {
@@ -375,13 +391,20 @@ function normalizeTargetRow(values, targetType, amountRule, context = {}) {
     return { ...values, name: split.name, feature: split.feature, defaultQty: Number(values.defaultQty || 0) };
   }
   if (targetType === 'quota') {
-    return { ...values, category: categoryGuess(values.name), priceTotal: Number(values.priceTotal || 0), priceMissing: hasMissingPrice(values.priceTotal) };
+    const { priceTotal, useBreakdown, tags, ...data } = values;
+    for (const key of Object.keys(QUOTA_COST_FIELDS)) delete data[key];
+    return { ...data, name: data.name || '', priceTotal: priceTotal ?? 0, priceProvided: Boolean(context.provided.priceTotal), priceMissing: !context.provided.priceTotal,
+      invalidPrice: Boolean(context.provided.priceTotal && priceTotal === null),
+      ...(useBreakdown === undefined ? {} : { useBreakdown: ['是','true','1','启用'].includes(String(useBreakdown).trim().toLowerCase()) }),
+      ...(tags === undefined ? {} : { tags: String(tags).split(/[,，;；]/).map(tag => tag.trim()).filter(Boolean) }) };
   }
   return { ...values, resourceType: targetType, unitPriceProvided: Boolean(context.provided?.unitPrice) };
 }
 
 function validateTargetRow(row, requiredFields, { targetType, regionKind }) {
   const issues = [];
+  if (row.invalidUnitBase) issues.push({ code: 'unit_base', severity: 'error', message: '请核对计价基数和单位' });
+  if (row.invalidPrice || row.invalidBreakdown || (targetType === 'boq_quota_bundle' && row.unitPriceProvided && row.invalidUnitPrice)) issues.push({ code: 'invalid_price', severity: 'error', message: '单价或分项金额不是有效数字' });
   requiredFields.forEach(field => {
     if (row[field.key] === '' || row[field.key] === null || row[field.key] === undefined || ((field.kind === 'number' || field.kind === 'money') && !Number.isFinite(Number(row[field.key])))) {
       issues.push({ code: `missing_${field.key}`, severity: 'error', message: `缺少必填字段「${field.label}」` });

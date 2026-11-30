@@ -1,7 +1,7 @@
 // 全局搜索：聚合定额、项目、指标、经验和常用入口
 import { quotaRepo, boqLibraryRepo, projectRepo, boqRepo, versionRepo, indicatorRepo, experienceCardRepo, resourceRepo } from '../data/repository.js?v=6.15';
 import { fmtMoney } from '../utils/dom.js?v=6.15';
-import { hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { lineMissingPrice, quotaPrice, quotaStatus } from '../utils/quotaPricing.js?v=6.15';
 
 const TYPE_META = {
   quota: { label: '定额', icon: 'menu_book' },
@@ -96,9 +96,9 @@ function quotaResults(rows, kw) {
       'quota',
       item.id,
       item.name || '未命名定额',
-      `${item.specialty || '通用'} · ${item.category || '未分类'} · ${item.unit || '-'} · ${hasMissingPrice(item.priceTotal) ? '缺单价' : fmtMoney(item.priceTotal)}`,
+      `${item.specialty || '通用'} · ${item.category || '未分类'} · ${item.unit || '-'} · ${quotaStatus(item) === 'missing' ? '缺单价' : fmtMoney(quotaPrice(item))}`,
       'quota',
-      { keyword: item.name || kw, selectedId: item.id, priceStatus: hasMissingPrice(item.priceTotal) ? 'missing' : '' },
+      { keyword: item.name || kw, selectedId: item.id, resetFilters: true, priceStatus: quotaStatus(item) === 'missing' ? 'missing' : '' },
       scoreText(item.name, kw) + 20,
       item.feature || ''
     ));
@@ -109,7 +109,7 @@ function projectResults(projects, lines, versions, kw) {
     .slice(0, 8)
     .map(project => {
       const projectLines = lines.filter(line => line.projectId === project.id);
-      const missing = projectLines.filter(line => hasMissingPrice(line.unitPrice)).length;
+      const missing = projectLines.filter(lineMissingPrice).length;
       const projectVersions = versions.filter(version => version.projectId === project.id).length;
       return result(
         'project',

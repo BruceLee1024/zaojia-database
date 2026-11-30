@@ -1,17 +1,20 @@
 // 视图：定额库
-import { quotaService } from '../services/quotaService.js?v=6.15';
+import { filterQuotaRows, quotaService } from '../services/quotaService.js?v=6.15';
 import { boqService } from '../services/boqService.js?v=6.15';
 import { fmtMoney, esc, $, openModal, closeModal, toast, scopedDom } from '../utils/dom.js?v=6.15';
 import { exportQuotaLibraryExcel, exportQuotaTemplate } from '../data/excel.js?v=6.15&build=20260818f';
-import { hasMissingPrice, quotaPriceStatus } from '../utils/costing.js?v=6.15';
+import { finiteAmount, roundMoney } from '../utils/costing.js?v=6.15';
+import { quotaPrice, quotaStatus } from '../utils/quotaPricing.js?v=6.15';
+import { quotaTracePanel } from './quotaTrace.js?v=6.15';
 import { BREAKDOWN_KEYS, compositionPanelShell, normalizeBreakdown, parseQuotaBreakdownInputValues } from './quotaResourceComposition.js?v=6.15';
 import { mountQuotaResourceComposition } from './quotaResourceCompositionPanel.js?v=6.15';
-import { BUILTIN_SPECIALTIES } from '../utils/specialty.js?v=6.15';
+import { BUILTIN_SPECIALTIES, normalizeSpecialty } from '../utils/specialty.js?v=6.15';
 
 const BREAKDOWN_COLORS = ['bg-blue-600', 'bg-emerald-500', 'bg-cyan-600', 'bg-amber-500', 'bg-purple-500', 'bg-sky-500', 'bg-rose-400'];
 const QUOTA_PAGE_SIZE = 20;
 const filterState = { keyword: '', category: '', specialty: '', unit: '', priceStatus: '', page: 1 };
-let editorState = { selectedId: '', modalItem: null };
+const editorState = { selectedId: '', modalItem: null, copyFrom: '' };
+let listRequest = 0;
 let lastRows = [];
 
 const emptyQuota = () => ({
@@ -23,7 +26,7 @@ const emptyQuota = () => ({
   work: '',
   rule: '',
   unit: '',
-  priceTotal: 0,
+  priceTotal: null,
   breakdown: normalizeBreakdown(),
   useBreakdown: false,
   tags: [],
@@ -31,6 +34,10 @@ const emptyQuota = () => ({
 
 function exposeQuotaActions() {
   window.__quota = {
+    openTrace: (view, params) => {
+      if (!document.getElementById('modal')?.classList.contains('hidden')) closeModal();
+      return window.__app.go(view, params);
+    },
     newItem: () => openQuotaForm(emptyQuota(), 'new'),
     select: id => selectQuota(id),
     edit: () => {
@@ -51,6 +58,10 @@ function exposeQuotaActions() {
       updateBreakdownSum();
     },
     updateBreakdownSum,
+    editBreakdown: () => {
+      editorState.modalItem.breakdownOrigin = '手工调整';
+      updateBreakdownSum();
+    },
     clearFilters: () => {
       filterState.keyword = '';
       filterState.category = '';
@@ -58,12 +69,12 @@ function exposeQuotaActions() {
       filterState.unit = '';
       filterState.priceStatus = '';
       filterState.page = 1;
-      render();
+      render(document.getElementById('workspace'), { preserveSelection: true });
     },
     showMissing: () => {
       filterState.priceStatus = 'missing';
       filterState.page = 1;
-      render();
+      render(document.getElementById('workspace'), { preserveSelection: true });
     },
     setPage: page => {
       filterState.page = Math.max(1, Number(page) || 1);
@@ -75,23 +86,21 @@ function exposeQuotaActions() {
 
 export async function render(workspace = document.getElementById('workspace'), { preserveSelection = false } = {}) {
   const params = window.__app?.state?.routeParams || {};
-  if (!preserveSelection && !params.selectedId && !(Array.isArray(params.quotaItemIds) && params.quotaItemIds[0])) editorState.selectedId = '';
-  if (params.resetFilters && params.selectedId) {
-    Object.assign(filterState, { specialty: '', category: '', unit: '', page: 1 });
-    delete params.resetFilters;
+  if (!preserveSelection) {
+    if (params.resetFilters) {
+      Object.assign(filterState, { keyword: '', priceStatus: '', specialty: '', category: '', unit: '', page: 1 });
+      delete params.resetFilters;
+    }
+    if (params.keyword != null) filterState.keyword = params.keyword;
+    if (params.priceStatus != null) filterState.priceStatus = params.priceStatus;
+    editorState.selectedId = params.selectedId || params.quotaItemIds?.[0] || '';
   }
-  if (params.keyword != null) filterState.keyword = params.keyword;
-  if (params.priceStatus != null) filterState.priceStatus = params.priceStatus;
-  const routedSelection = params.selectedId || (Array.isArray(params.quotaItemIds) ? params.quotaItemIds[0] : '');
-  if (routedSelection) editorState.selectedId = routedSelection;
-  else if (!preserveSelection) editorState.selectedId = '';
   const routeNotice = quotaRouteNotice(params);
-  const [cats, specialties, units, allRows] = await Promise.all([
-    quotaService.categories(),
-    quotaService.specialties(),
-    quotaService.units(),
-    quotaService.list(),
-  ]);
+  const allRows = await quotaService.list();
+  const cats = [...new Set(allRows.map(item => item.category || '未分类'))].sort();
+  const specialties = [...new Set(allRows.map(item => normalizeSpecialty(item.specialty)).filter(Boolean))].sort();
+  const units = [...new Set(allRows.map(item => item.unit).filter(Boolean))].sort();
+  if (workspace.isInvalidated) return;
   exposeQuotaActions();
   workspace.innerHTML = `
     <div class="page-frame library-workbench h-full flex flex-col">
@@ -101,7 +110,7 @@ export async function render(workspace = document.getElementById('workspace'), {
 
         <div class="library-filter-row">
           <div class="relative min-w-0">
-            <input id="qKw" value="${esc(filterState.keyword)}" placeholder="搜索清单名称 / 项目特征 / 关键词..."
+            <input id="qKw" value="${esc(filterState.keyword)}" placeholder="搜索定额编码、名称、特征或标签"
               class="h-10 w-full border border-slate-300 bg-white pl-10 pr-3 text-sm" />
             <span class="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-[19px]">search</span>
           </div>
@@ -121,6 +130,8 @@ export async function render(workspace = document.getElementById('workspace'), {
             <option value="">价格状态</option>
             <option value="priced" ${filterState.priceStatus === 'priced' ? 'selected' : ''}>已有单价</option>
             <option value="missing" ${filterState.priceStatus === 'missing' ? 'selected' : ''}>缺单价</option>
+            <option value="zero" ${filterState.priceStatus === 'zero' ? 'selected' : ''}>零单价</option>
+            <option value="adjustment" ${filterState.priceStatus === 'adjustment' ? 'selected' : ''}>负价调整</option>
           </select>
           <button onclick="window.__quota.clearFilters()" class="h-10 px-3 text-sm border border-slate-300 bg-white text-slate-600 hover:bg-slate-50">清除筛选</button><span class="library-toolbar-divider" aria-hidden="true"></span><button id="btnTpl" class="h-10 px-3 text-sm border border-slate-300 bg-white text-slate-700 hover:bg-slate-50">下载模板</button><button id="btnExport" class="h-10 px-3 text-sm border border-slate-300 bg-white text-slate-700 hover:bg-slate-50">导出定额库</button><button id="btnImport" class="h-10 px-3 text-sm border border-teal-300 bg-white text-teal-700">导入 Excel</button><button onclick="window.__quota.newItem()" class="h-10 px-4 text-sm brand-bg text-white">新增定额</button></div>
         </div>
@@ -143,7 +154,7 @@ export async function render(workspace = document.getElementById('workspace'), {
               <thead>
                 <tr class="text-left border-b">
                   <th class="py-2.5 px-3 w-28">专业</th><th class="py-2.5 px-3 w-32">分类</th>
-                  <th class="px-3 w-52">清单名称</th>
+                  <th class="px-3 w-52">定额名称</th>
                   <th class="px-3">项目特征</th>
                   <th class="px-3 w-16">单位</th>
                   <th class="px-3 w-28 text-right">综合单价(元)</th>
@@ -171,7 +182,7 @@ export async function render(workspace = document.getElementById('workspace'), {
   $('#btnImport', workspace).onclick = importExcel;
   $('#btnTpl', workspace).onclick = () => exportQuotaTemplate().catch(error => toast(error.message || '模板下载失败', 'error'));
   $('#btnExport', workspace).onclick = exportLibrary;
-  await renderList(workspace);
+  await renderList(workspace, allRows);
 }
 
 async function exportLibrary() {
@@ -190,9 +201,15 @@ export function quotaRouteNotice(params = {}) {
   return `来自“资源健康”：${count} 条定额的材料/设备价格或元数据已变更，请打开人材机组成对比并确认刷新快照。`;
 }
 
-async function renderList(workspace = document.getElementById('workspace')) {
+async function renderList(workspace = document.getElementById('workspace'), initialRows) {
   const document = scopedDom(workspace);
-  const [rows, allRows] = await Promise.all([quotaService.list(filterState), quotaService.list()]);
+  const request = ++listRequest;
+  const selectedId = editorState.selectedId;
+  const [allRows, trace] = await Promise.all([initialRows || quotaService.list(), selectedId ? quotaService.trace(selectedId) : null]);
+  const rows = filterQuotaRows(allRows, filterState);
+  if (request !== listRequest || workspace.isInvalidated || !document.getElementById('qList')) return;
+  const selected = rows.find(row => row.id === selectedId);
+  if (selected) selected.trace = trace;
   lastRows = rows;
   if (editorState.selectedId && !rows.some(row => row.id === editorState.selectedId)) editorState.selectedId = '';
   const pagination = paginateQuotas(rows, filterState.page);
@@ -340,12 +357,12 @@ function inspector(it) {
 
   const missing = isQuotaMissing(it);
   const rows = breakdownRows(it);
+  const splitTotal = roundMoney(rows.reduce((total, row) => total + row.value, 0));
   return `
     <div class="h-full flex flex-col">
       <div class="px-4 py-4 border-b border-slate-200 shrink-0">
         <div class="flex items-start justify-between gap-3">
           <div class="min-w-0">
-            <div class="text-xs font-semibold text-teal-700">质量提醒</div>
             <h2 class="mt-2 text-xl font-semibold leading-7 text-slate-950">${esc(it.name || '未命名定额')}</h2>
             <div class="mt-2 flex flex-wrap gap-2">
               <span class="badge badge-blue">${esc(it.category || '未分类')}</span>
@@ -362,24 +379,27 @@ function inspector(it) {
         <div class="grid grid-cols-3 divide-x divide-slate-200 rounded-lg border border-slate-200 bg-slate-50">
           ${detailMetric('单位', esc(it.unit || '-'))}
           ${detailMetric('综合单价', missing ? '-' : fmtMoney(it.priceTotal))}
-          ${detailMetric('价格状态', missing ? '缺单价' : '已定价')}
+          ${detailMetric('价格状态', PRICE_LABELS[quotaStatus(it)])}
         </div>
 
         ${detailBlock('定额编码', it.code || '未填写定额编码。')}
         ${detailBlock('项目特征', it.feature || '未填写项目特征。')}
         ${detailBlock('工作内容', it.work || '未填写工作内容。')}
-        ${detailBlock('计算规则', it.rule || '按设计图示或当前定额口径计算。')}
-        ${detailBlock('清单库引用', `被 ${Number(it.libraryUsageCount || 0)} 条清单关系套用；项目中另有 ${Number(it.projectUsageCount || 0)} 条引用。`)}
+        ${detailBlock('计算规则', it.rule || '未填写计算规则。')}
+        ${detailBlock('套用情况', `清单库条目 ${it.libraryUsageCount || 0} 条，项目清单行 ${it.projectUsageCount || 0} 条。`)}
 
         <section>
           <div class="mb-3 flex items-center justify-between">
-            <div class="font-semibold text-slate-800">价格组成（元 / ${esc(it.unit || '单位')}）</div>
-            <div class="text-xs text-slate-500">合计 ${missing ? '-' : fmtMoney(it.priceTotal)}</div>
+            <div class="font-semibold text-slate-800">费用拆分（元 / ${esc(it.unit || '单位')}）</div>
+            <div class="text-xs text-slate-500">${rows.length ? '分项合计 ' + fmtMoney(splitTotal) : ''}</div>
           </div>
           <div class="space-y-3">
-            ${rows.map((row, index) => breakdownBar(row, index)).join('')}
+            ${rows.length ? rows.map(breakdownBar).join('') : '<p class="text-sm text-slate-500">未启用费用拆分</p>'}
+            ${rows.length && it.breakdownOrigin ? detailBlock('分项依据', it.breakdownOrigin) : ''}
+            ${rows.length && !missing && splitTotal !== roundMoney(quotaPrice(it)) ? `<p class="text-xs text-amber-800">分项合计 ${fmtMoney(splitTotal)}，项目按综合单价 ${fmtMoney(quotaPrice(it))} 套用。</p>` : ''}
           </div>
         </section>
+        ${quotaTracePanel(it)}
       </div>
 
       <div class="px-4 py-4 border-t border-slate-200 bg-white shrink-0">
@@ -421,17 +441,11 @@ function detailBlock(title, value) {
 }
 
 function breakdownRows(it) {
-  const price = Number(it.priceTotal || 0);
-  const base = it.breakdown || {};
-  const sum = BREAKDOWN_KEYS.reduce((total, key) => total + Number(base[key] || 0), 0);
-  const source = it.useBreakdown && sum > 0
-    ? base
-    : { 人工: price * 0.24, 材料: price * 0.1, 机械: price * 0.52, 管理费: price * 0.09, 利润: price * 0.03, 风险: price * 0.02 };
-  const total = BREAKDOWN_KEYS.reduce((acc, key) => acc + Number(source[key] || 0), 0) || 1;
+  if (!it.useBreakdown) return [];
+  const parts = normalizeBreakdown(it.breakdown);
+  const magnitude = BREAKDOWN_KEYS.reduce((sum, key) => sum + Math.abs(parts[key]), 0);
   return BREAKDOWN_KEYS.map(key => ({
-    key,
-    value: Number(source[key] || 0),
-    ratio: Number(source[key] || 0) / total,
+    key, value: parts[key], ratio: magnitude ? Math.abs(parts[key]) / magnitude : 0,
   }));
 }
 
@@ -439,10 +453,10 @@ function breakdownBar(row, index) {
   return `<div class="grid grid-cols-[56px_minmax(0,1fr)_72px_52px] items-center gap-2 text-xs">
     <div class="font-medium text-slate-600">${row.key}</div>
     <div class="h-2 rounded-full bg-slate-100 overflow-hidden">
-      <div class="h-full rounded-full ${BREAKDOWN_COLORS[index]}" style="width:${Math.max(3, Math.round(row.ratio * 100))}%"></div>
+      <div class="h-full rounded-full ${BREAKDOWN_COLORS[index]}" style="width:${Math.round(row.ratio * 100)}%"></div>
     </div>
     <div class="text-right tabular-nums text-slate-700">${row.value.toFixed(2)}</div>
-    <div class="text-right tabular-nums text-slate-400">${Math.round(row.ratio * 100)}%</div>
+    <div class="text-right tabular-nums text-slate-400" title="占各分项金额绝对值之和的比例">${Math.round(row.ratio * 100)}%</div>
   </div>`;
 }
 
@@ -450,19 +464,17 @@ function bottomPanels(rows) {
   const missingRows = rows.filter(isQuotaMissing);
   const unitMissing = rows.filter(row => !row.unit);
   const unclassified = rows.filter(row => !row.category || row.category === '未分类');
-  const recent = [...rows].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))).slice(0, 3);
+  const recent = rows.filter(row => row.updatedAt).sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))).slice(0, 3);
   return `
     <div class="rounded-lg border border-slate-200 bg-white p-4">
       <div class="mb-3 flex items-center justify-between">
-        <div class="font-semibold text-slate-900">最近导入</div>
-        <button class="text-xs text-slate-500 hover:text-teal-700">更多 ›</button>
+        <div class="font-semibold text-slate-900">最近修改</div>
       </div>
-      <div class="space-y-2">${recent.length ? recent.map(row => bottomRow(row.name, row.category || '未分类', row.updatedAt ? new Date(row.updatedAt).toLocaleDateString('zh-CN') : '本地数据', 'badge-green', '成功')).join('') : emptyBottom('暂无导入记录')}</div>
+      <div class="space-y-2">${recent.length ? recent.map(row => bottomRow(row, new Date(row.updatedAt).toLocaleDateString('zh-CN'))).join('') : emptyBottom('暂无修改记录')}</div>
     </div>
     <div class="rounded-lg border border-slate-200 bg-white p-4">
       <div class="mb-3 flex items-center justify-between">
-        <div class="font-semibold text-slate-900">质量提醒（近 7 天）</div>
-        <button onclick="window.__quota.showMissing()" class="text-xs text-slate-500 hover:text-teal-700">更多 ›</button>
+        <div class="font-semibold text-slate-900">资料待完善</div>
       </div>
       <div class="space-y-2">
         ${qualityRow('缺单价条目', missingRows.length, 'warning', 'text-red-600')}
@@ -475,17 +487,14 @@ function bottomPanels(rows) {
         <div class="font-semibold text-slate-900">缺单价待补（共 ${missingRows.length} 条）</div>
         <button onclick="window.__quota.showMissing()" class="text-xs text-slate-500 hover:text-teal-700">更多 ›</button>
       </div>
-      <div class="space-y-2">${missingRows.slice(0, 3).map(row => bottomRow(row.name, row.category || '未分类', row.unit || '-', 'badge-yellow', '待补')).join('') || emptyBottom('暂无缺单价条目')}</div>
+      <div class="space-y-2">${missingRows.slice(0, 3).map(row => bottomRow(row, row.unit || '待补价')).join('') || emptyBottom('暂无缺单价条目')}</div>
     </div>
   `;
 }
 
-function bottomRow(title, meta, extra, badgeCls, badgeText) {
-  return `<div class="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2 text-sm">
-    <div class="font-medium text-slate-700 truncate" title="${esc(title)}">${esc(title || '-')}</div>
-    <div class="text-xs text-slate-500 truncate max-w-[120px]">${esc(meta || '-')}</div>
-    <span class="badge ${badgeCls}">${esc(badgeText)}</span>
-  </div>`;
+function bottomRow(item, label) {
+  return `<button type="button" class="flex w-full items-center justify-between gap-2 text-left text-sm hover:text-teal-700" onclick="window.__quota.select(${esc(JSON.stringify(item.id))})">
+    <span class="truncate">${esc(item.name || '-')}</span><span class="shrink-0 text-xs text-slate-500">${esc(label)}</span></button>`;
 }
 
 function qualityRow(label, value, icon, cls) {
@@ -502,23 +511,24 @@ function emptyBottom(text) {
   return `<div class="py-5 text-center text-sm text-slate-400">${esc(text)}</div>`;
 }
 
+const PRICE_LABELS = { available: '已定价', adjustment: '负价调整', zero: '零单价', missing: '缺单价' };
 function priceBadge(it) {
-  const status = quotaPriceStatus(it.priceTotal, it.priceStatus !== 'missing');
-  if (status === 'adjustment') return '<span class="badge badge-yellow">负价调整</span>';
-  if (status === 'zero') return '<span class="badge badge-yellow">零单价</span>';
-  return status === 'missing' ? '<span class="badge badge-red">缺单价</span>' : '<span class="badge badge-green">已定价</span>';
+  const status = quotaStatus(it);
+  const tone = status === 'missing' ? 'red' : status === 'available' ? 'green' : 'yellow';
+  return `<span class="badge badge-${tone}">${PRICE_LABELS[status]}</span>`;
 }
 
-function isQuotaMissing(it) { return ['missing', 'zero'].includes(it?.priceStatus || quotaPriceStatus(it?.priceTotal, it?.priceMissing !== true)); }
+function isQuotaMissing(it) { return quotaStatus(it) === 'missing'; }
 
 function selectedItem() {
   return lastRows.find(row => row.id === editorState.selectedId) || null;
 }
 
 async function selectQuota(id) {
+  if (!lastRows.some(row => row.id === id)) Object.assign(filterState, { keyword: '', category: '', specialty: '', unit: '', priceStatus: '', page: 1 });
   editorState.selectedId = id;
   await render(document.getElementById('workspace'), { preserveSelection: true });
-  if (window.matchMedia('(max-width: 767px)').matches) openModal('定额详情', inspector(selectedItem()));
+  if (editorState.selectedId === id && window.matchMedia('(max-width: 767px)').matches) openModal('定额详情', inspector(selectedItem()));
 }
 
 async function removeQuota(id) {
@@ -533,7 +543,8 @@ async function removeQuota(id) {
     usage = await quotaService.remove(id, { force: true });
   }
   if (editorState.selectedId === id) editorState.selectedId = '';
-  await renderList();
+  if (!document.getElementById('modal')?.classList.contains('hidden')) closeModal();
+  await render(document.getElementById('workspace'), { preserveSelection: true });
   toast(usage.total ? `已删除，已处理 ${usage.total} 处引用` : '已删除');
 }
 
@@ -547,10 +558,12 @@ function openQuotaForm(item, mode = 'edit') {
     tags: [...(item.tags || [])],
   };
   editorState.modalItem = draft;
+  editorState.copyFrom = mode === 'copy' ? item.id : '';
+  editorState.previousPriceNote = mode === 'edit' ? item.priceNote || '' : '';
   const title = mode === 'new' ? '新增定额' : mode === 'copy' ? '复制为新定额' : '编辑定额';
   openModal(title, quotaForm(draft), `
     <button onclick="window.__modalClose ? window.__modalClose() : document.getElementById('modal').classList.add('hidden')" class="px-3 py-1.5 text-sm border border-slate-300 bg-white text-slate-700 rounded">取消</button>
-    <button onclick="window.__quota.save()" class="px-3 py-1.5 text-sm brand-bg text-white rounded">保存定额</button>
+    <button id="qf_save" onclick="window.__quota.save()" class="px-3 py-1.5 text-sm brand-bg text-white rounded">保存定额</button>
   `);
   updateBreakdownSum();
   mountQuotaResourceComposition(draft, { onApplied: syncAppliedCompositionToForm, getBaseBreakdown: captureQuotaFormBreakdown });
@@ -598,14 +611,14 @@ function quotaForm(it) {
               <span class="material-symbols-outlined text-[18px] text-teal-700" aria-hidden="true">auto_awesome</span>
               AI 辅助录入
             </div>
-            <div class="mt-1 text-xs text-teal-800/80">根据清单名称、项目特征和综合单价，补全分类、单位、标签、工作内容、计算规则和人材机拆分。</div>
+            <div class="mt-1 text-xs text-teal-800/80">根据名称和项目特征补全资料。费用可按综合单价单独试算。</div>
           </div>
           <div class="flex shrink-0 items-center gap-2">
             <button type="button" onclick="window.__quota.aiAssist('fill')" class="h-8 px-3 text-xs font-medium brand-bg text-white flex items-center gap-1">
               <span class="material-symbols-outlined text-[16px]" aria-hidden="true">magic_button</span>AI 补全
             </button>
             <button type="button" onclick="window.__quota.aiAssist('breakdown')" class="h-8 px-3 text-xs font-medium border border-teal-300 bg-white text-teal-800 hover:bg-teal-50 flex items-center gap-1">
-              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">account_tree</span>拆分价格
+              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">account_tree</span>按比例试算
             </button>
           </div>
         </div>
@@ -613,7 +626,7 @@ function quotaForm(it) {
 
       <section class="rounded-lg border border-slate-200 bg-white p-4">
         <div class="mb-3 font-semibold text-slate-900">基础信息</div>
-        <div class="grid grid-cols-4 gap-3">
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
           <datalist id="quotaSpecialties">${BUILTIN_SPECIALTIES.map(value => `<option value="${esc(value)}"></option>`).join('')}</datalist>
           <label class="block">
             <span class="text-xs font-medium text-slate-500">定额编码</span>
@@ -632,8 +645,8 @@ function quotaForm(it) {
             <input id="qf_unit" class="mt-1 h-10 w-full border bg-slate-50 px-3 text-sm" value="${esc(it.unit)}" />
           </label>
           <label class="block">
-            <span class="text-xs font-medium text-slate-500">综合单价 <span class="text-red-500">*</span></span>
-            <input id="qf_price" type="number" step="0.01" class="mt-1 h-10 w-full border bg-slate-50 px-3 text-sm tabular-nums" value="${it.priceTotal || 0}" />
+            <span class="text-xs font-medium text-slate-500">综合单价（元）</span>
+            <input id="qf_price" oninput="window.__quota.updateBreakdownSum()" placeholder="待补价" type="number" step="0.01" class="mt-1 h-10 w-full border bg-slate-50 px-3 text-sm tabular-nums" value="${isQuotaMissing(it) ? '' : quotaPrice(it)}" />
           </label>
           <label class="block">
             <span class="text-xs font-medium text-slate-500">关键词标签</span>
@@ -677,17 +690,24 @@ function quotaForm(it) {
           </label>
         </div>
         <div id="qf_bd" class="${it.useBreakdown ? '' : 'hidden'}">
-          <div class="grid grid-cols-4 gap-3">
+          <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
             ${BREAKDOWN_KEYS.map(key => `
               <label class="block rounded-lg border border-slate-200 bg-slate-50 p-3">
                 <span class="text-xs font-medium text-slate-500">${key}</span>
-                <input data-bd="${key}" oninput="window.__quota.updateBreakdownSum()" type="number" step="0.01" class="mt-1 h-9 w-full border bg-white px-2 text-sm tabular-nums" value="${b[key] || 0}" />
+                <input data-bd="${key}" oninput="window.__quota.editBreakdown()" type="number" step="0.01" class="mt-1 h-9 w-full border bg-white px-2 text-sm tabular-nums" value="${b[key] || 0}" />
               </label>
             `).join('')}
           </div>
           <div class="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600" id="qf_bdsum">分项合计：¥0</div>
         </div>
       </section>
+      <details class="rounded-lg border border-slate-200 bg-white p-4">
+        <summary class="cursor-pointer font-semibold text-slate-900">定额来源与调价依据</summary>
+        <div class="mt-3 grid grid-cols-2 gap-3">
+          ${[['source', '定额来源'], ['applicableRegion', '适用地区'], ['edition', '定额版本'], ['priceNote', '调价依据']].map(([key, label]) =>
+            `<label class="block"><span class="text-xs text-slate-500">${label}</span><input id="qf_${key}" value="${esc(it[key] || '')}" class="mt-1 h-10 w-full border bg-slate-50 px-3 text-sm"></label>`).join('')}
+        </div>
+      </details>
       ${compositionPanelShell(it)}
     </div>
   `;
@@ -811,8 +831,19 @@ function setFieldValue(id, value, overwrite = false) {
 }
 
 function applyQuotaSuggestion(suggestion, mode) {
-  const overwrite = mode === 'breakdown';
   let changed = 0;
+  if (mode === 'breakdown') {
+    if (!(Number(document.getElementById('qf_price')?.value) > 0)) return 0;
+    document.getElementById('qf_usebd').checked = true;
+    editorState.modalItem.breakdownOrigin = '比例试算';
+    window.__quota.toggleBreakdown(true);
+    BREAKDOWN_KEYS.forEach(key => {
+      const input = document.querySelector(`#qf_bd input[data-bd="${key}"]`);
+      input.value = suggestion.breakdown[key] || 0;
+    });
+    updateBreakdownSum();
+    return 1;
+  }
   changed += setFieldValue('qf_cat', suggestion.category, false) ? 1 : 0;
   changed += setFieldValue('qf_unit', suggestion.unit, false) ? 1 : 0;
   changed += setFieldValue('qf_work', suggestion.work, false) ? 1 : 0;
@@ -827,21 +858,6 @@ function applyQuotaSuggestion(suggestion, mode) {
     }
   }
 
-  const total = parseFloat(document.getElementById('qf_price')?.value) || 0;
-  const shouldApplyBreakdown = total > 0 && (mode === 'breakdown' || mode === 'fill');
-  if (shouldApplyBreakdown) {
-    const checkbox = document.getElementById('qf_usebd');
-    if (checkbox) checkbox.checked = true;
-    window.__quota.toggleBreakdown(true);
-    BREAKDOWN_KEYS.forEach(key => {
-      const input = document.querySelector(`#qf_bd input[data-bd="${key}"]`);
-      if (input && (overwrite || !parseFloat(input.value))) {
-        input.value = suggestion.breakdown[key] || 0;
-        changed += 1;
-      }
-    });
-    updateBreakdownSum();
-  }
   return changed;
 }
 
@@ -856,10 +872,10 @@ function aiAssistQuotaForm(mode = 'fill') {
   const changed = applyQuotaSuggestion(suggestion, mode);
   syncModalDraft();
   if (!changed) {
-    toast('当前字段已经比较完整，可直接检查后保存。');
+    toast(mode === 'breakdown' ? '请先填写大于零的综合单价' : '当前字段已填写，可检查后保存。');
     return;
   }
-  toast(mode === 'breakdown' ? '已按综合单价生成价格拆分' : 'AI 已补全空白字段，请检查后保存', 'success');
+  toast(mode === 'breakdown' ? '已按比例试算，保存后会保留试算依据' : 'AI 已补全空白字段，请检查后保存', 'success');
 }
 
 function syncModalDraft() {
@@ -869,7 +885,8 @@ function syncModalDraft() {
   it.specialty = (val('qf_specialty') || '').trim();
   it.code = (val('qf_code') || '').trim();
   it.unit = (val('qf_unit') || '').trim();
-  it.priceTotal = parseFloat(val('qf_price')) || 0;
+  it.priceTotal = finiteAmount(val('qf_price'));
+  for (const key of ['source', 'edition', 'applicableRegion', 'priceNote']) it[key] = (val('qf_' + key) || '').trim();
   it.tags = (val('qf_tags') || '').split(/[,，]/).map(s => s.trim()).filter(Boolean);
   it.name = (val('qf_name') || '').trim();
   it.feature = (val('qf_feature') || '').trim();
@@ -889,7 +906,9 @@ function updateBreakdownSum() {
   const el = document.getElementById('qf_bdsum');
   if (!el) return;
   const sum = Array.from(document.querySelectorAll('#qf_bd input[data-bd]')).reduce((total, input) => total + (parseFloat(input.value) || 0), 0);
-  el.textContent = '分项合计：¥' + sum.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+  const price = finiteAmount(document.getElementById('qf_price')?.value);
+  const origin = editorState.modalItem?.breakdownOrigin;
+  el.textContent = [origin, `分项合计 ${fmtMoney(sum)}`, price !== null && roundMoney(sum) !== roundMoney(price) ? `项目按综合单价 ${fmtMoney(price)} 套用` : ''].filter(Boolean).join(' · ');
 }
 
 async function saveFromModal() {
@@ -898,25 +917,25 @@ async function saveFromModal() {
     toast('请填写清单名称', 'error');
     return;
   }
-  const saved = await quotaService.save({
-    id: it.id || null,
-    category: it.category || '',
-    specialty: it.specialty || '',
-    name: it.name,
-    feature: it.feature || '',
-    work: it.work || '',
-    rule: it.rule || '',
-    unit: it.unit || '',
-    priceTotal: parseFloat(it.priceTotal) || 0,
-    breakdown: it.breakdown || emptyQuota().breakdown,
-    useBreakdown: !!it.useBreakdown,
-    tags: it.tags || [],
-  });
-  editorState.selectedId = saved.id;
-  editorState.modalItem = null;
-  closeModal();
-  toast('已保存', 'success');
-  await renderList();
+  const button = document.getElementById('qf_save');
+  if (!button || button.disabled) return;
+  button.disabled = true;
+  try {
+    const fields = {};
+    for (const key of ['id', 'code', 'name', 'category', 'specialty', 'unit', 'feature', 'work', 'rule', 'priceTotal',
+      'breakdown', 'useBreakdown', 'tags', 'breakdownOrigin', 'source', 'edition', 'applicableRegion', 'priceNote']) fields[key] = it[key];
+    const reason = it.priceNote !== editorState.previousPriceNote ? it.priceNote : '';
+    const saved = await quotaService.save(fields, { copyFrom: editorState.copyFrom, reason });
+    editorState.selectedId = saved.id;
+    editorState.modalItem = null;
+    closeModal();
+    await render(document.getElementById('workspace'), { preserveSelection: true });
+    toast('已保存', 'success');
+  } catch (error) {
+    toast(error.message || '保存定额失败', 'error');
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function copySelectedQuota() {
@@ -933,8 +952,13 @@ async function addSelectedToBoq() {
     toast('先去「我的项目」新建/选择项目，或进入「工程量清单」选择项目后再加入清单。', 'error');
     return;
   }
-  await boqService.addFromQuota(projectId, it.id, 0);
-  toast('已加入当前项目清单', 'success');
+  try {
+    await boqService.addFromQuota(projectId, it.id, 0);
+    await renderList();
+    toast('已加入当前项目清单', 'success');
+  } catch (error) {
+    toast(error.message || '加入清单失败', 'error');
+  }
 }
 
 async function importExcel() {
