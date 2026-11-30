@@ -5,6 +5,8 @@ import {
 import { calculateQuotaRelations, parseQuotaUnit } from '../assets/services/boqQuotaRelationService.js?v=6.15';
 import { groupBundleRows, importBoqQuotaBundle } from '../assets/services/boqQuotaBundleImportService.js?v=6.15';
 import { boqLibraryService } from '../assets/services/boqLibraryService.js?v=6.15';
+import { boqService } from '../assets/services/boqService.js?v=6.15';
+import { versionService } from '../assets/services/versionService.js?v=6.15';
 
 export async function testBoqQuotaRelations() {
   const originalStorage = globalThis.localStorage;
@@ -53,10 +55,36 @@ export async function testBoqQuotaRelations() {
     assert.equal(projectLine.pricingMode, 'composition');
     assert.equal((await projectBoqQuotaRelationRepo.byBoqLine(projectLine.id)).length, 2);
     await testLegacyUnitsAndCopies();
+    await testFixedQuotaTotal();
   } finally {
     globalThis.localStorage = originalStorage;
     globalThis.window = originalWindow;
   }
+}
+
+async function testFixedQuotaTotal() {
+  await reset();
+  const quota = { id: 'fixed', name: '整项检测', unit: '项', priceTotal: 10 };
+  await quotaRepo.replaceAll([quota]);
+  await projectRepo.replaceAll([{ id: 'p', name: '检测工程' }]);
+  const library = await boqLibraryService.save({ name: '池壁检测', unit: 'm²', defaultQty: 3,
+    quotaRelations: [{ quotaItemId: quota.id, quantityBasis: 'total', quantityValue: 1 }] });
+  const line = await boqLibraryService.applyToProject(library.id, 'p');
+  assert.deepEqual([line.unitPrice, line.amount], [3.33, 10]);
+  const [link] = await projectBoqQuotaRelationRepo.byBoqLine(line.id);
+  const tinyUnitPrice = calculateQuotaRelations([link], 10000);
+  assert.deepEqual([tinyUnitPrice.unitPrice, tinyUnitPrice.lineAmount, tinyUnitPrice.priceStatus], [0, 10, 'available']);
+  assert.equal(calculateQuotaRelations([{ ...link, quantityBasis: 'per_unit' }], .0001).unitPrice, 10);
+  const revised = await boqService.update(line.id, { qty: 7, factor: 1.5 });
+  assert.deepEqual([revised.unitPrice, revised.amount], [1.43, 15]);
+  await boqService.batchAdjust('p', '全部', 2);
+  assert.equal((await projectRepo.findById('p')).totalCost, 30);
+  const version = await versionService.createFromCurrent('p');
+  const restored = await versionService.restore(version.id);
+  assert.equal(restored.totalCost, 30);
+  const [restoredLine] = await boqRepo.byProject('p');
+  assert.equal(restoredLine.boqLibraryItemId, library.id);
+  assert.equal((await boqService.update(restoredLine.id, { qty: 13 })).amount, 30);
 }
 
 async function testLegacyUnitsAndCopies() {

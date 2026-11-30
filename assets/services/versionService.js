@@ -17,7 +17,7 @@ const LINE_FIELDS = [
   'resourceItemId', 'resourcePriceId', 'resourceSnapshot', 'resourcePriceSnapshot', 'resourceReferenceStatus', 'resourceReferenceNote',
   'linkedResourceItemId', 'linkedResourceSnapshot', 'linkedEquipmentLineId', 'linkedResourceReferenceStatus', 'linkedResourceReferenceNote',
   'installationResourceItemId', 'manualInstallationResourceId',
-  'quotaPriceStatus', 'pricingMode', 'compositionUnitPrice', 'quotaRelations',
+  'quotaPriceStatus', 'pricingMode', 'compositionUnitPrice', 'boqLibraryItemId', 'quotaRelations',
 ];
 
 export const versionService = {

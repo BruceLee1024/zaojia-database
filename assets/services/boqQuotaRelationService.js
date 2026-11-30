@@ -4,7 +4,7 @@ import {
 } from '../data/repository.js?v=6.15';
 import { transactRecords } from '../data/importRepository.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
-import { quotaPriceStatus, roundMoney } from '../utils/costing.js?v=6.15';
+import { calculateAmount, quotaPriceStatus, roundMoney } from '../utils/costing.js?v=6.15';
 import { normalizeQuotaBreakdown, QUOTA_BREAKDOWN_KEYS } from '../utils/quotaBreakdown.js?v=6.15';
 import { parseQuotaUnit, quotaPrice, quotaStatus, quotaUnitsPerLineUnit } from '../utils/quotaPricing.js?v=6.15';
 export { parseQuotaUnit } from '../utils/quotaPricing.js?v=6.15';
@@ -53,7 +53,7 @@ export function normalizeQuotaRelation(relation = {}, { scope = 'library', owner
   };
 }
 
-export function calculateQuotaRelations(relations = [], boqQty = 0) {
+export function calculateQuotaRelations(relations = [], boqQty = 0, lineFactor = 1) {
   const parentQty = Number(boqQty) || 0;
   const rows = [...relations].sort((a, b) => Number(a.sortOrder || 0) - Number(b.sortOrder || 0)).map(relation => {
     const price = Number(relation.quotaSnapshot?.priceTotal ?? relation.sourceUnitPrice ?? 0) || 0;
@@ -61,7 +61,7 @@ export function calculateQuotaRelations(relations = [], boqQty = 0) {
     const value = Number(relation.quantityValue) || 0;
     const totalQty = relation.quantityBasis === 'total' ? value : parentQty * value;
     const amount = roundMoney(totalQty * price * factor);
-    const contributionUnitPrice = parentQty ? amount / parentQty : relation.quantityBasis === 'per_unit' ? value * price * factor : 0;
+    const contributionUnitPrice = relation.quantityBasis === 'total' ? (parentQty ? amount / parentQty : 0) : value * price * factor;
     const contributionBreakdown = Object.fromEntries(QUOTA_BREAKDOWN_KEYS.map(key => [
       key,
       Number(relation.quotaSnapshot?.breakdown?.[key] || 0) * factor * (relation.quantityBasis === 'total' ? (parentQty ? value / parentQty : 0) : value),
@@ -77,7 +77,13 @@ export function calculateQuotaRelations(relations = [], boqQty = 0) {
   const calculable = currencies.size === 1 && rows.every(row => row.quantityStatus !== 'needs_review' && (row.quantityBasis !== 'total' || parentQty > 0));
   const unitPrice = calculable ? roundMoney(rawUnitPrice) : 0;
   const priced = calculable && rows.every(row => quotaStatus(row.quotaSnapshot) !== 'missing');
-  return { rows, currency: currencies.size === 1 ? [...currencies][0] : '', unitPrice, priceStatus: quotaPriceStatus(unitPrice, priced), amount: rows.reduce((sum, row) => sum + row.amount, 0), breakdown, calculable };
+  const amount = roundMoney(rows.reduce((sum, row) => sum + row.amount, 0));
+  // Fixed quantities are priced for the whole line. Its rounded display unit price can lose cents.
+  const hasFixedQuantity = rows.some(row => row.quantityBasis === 'total');
+  const lineAmount = hasFixedQuantity && calculable ? roundMoney(calculateAmount(1, amount, lineFactor))
+    : calculateAmount(parentQty, unitPrice, lineFactor);
+  return { rows, currency: currencies.size === 1 ? [...currencies][0] : '', unitPrice, priceStatus: quotaPriceStatus(hasFixedQuantity ? rawUnitPrice : unitPrice, priced),
+    amount, lineAmount, breakdown, calculable };
 }
 
 export function defaultQuotaLink(item, quota, quotaItemId = quota?.id) {

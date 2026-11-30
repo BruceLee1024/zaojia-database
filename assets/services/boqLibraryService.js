@@ -1,7 +1,7 @@
 // 独立清单库：标准清单条目维护与套用到项目
 import { boqLibraryQuotaRelationRepo, boqLibraryRepo, quotaRepo } from '../data/repository.js?v=6.15';
 import { parseExcel, rowToBoqLibraryItem } from '../data/excel.js?v=6.15&build=20261127r1';
-import { calculateAmount, finiteAmount } from '../utils/costing.js?v=6.15';
+import { finiteAmount } from '../utils/costing.js?v=6.15';
 import { transactRecords } from '../data/importRepository.js?v=6.15';
 import { assertProjectEditable } from './projectLockService.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
@@ -247,7 +247,7 @@ export const boqLibraryService = {
         id: uid(), projectId, boqLibraryItemId: item.id, quotaItemId: links.length === 1 ? links[0].quotaItemId : '',
         code: item.code, name: item.name, feature: item.feature, unit: item.unit, qty, factor: 1,
         pricingMode: links.length ? 'composition' : 'manual', compositionUnitPrice: composition.unitPrice,
-        unitPrice: composition.unitPrice, amount: calculateAmount(qty, composition.unitPrice, 1), quotaPriceStatus: links.length ? composition.priceStatus : '',
+        unitPrice: composition.unitPrice, amount: composition.lineAmount, quotaPriceStatus: links.length ? composition.priceStatus : '',
         priceMissing: composition.priceStatus === 'missing', structureGroup: item.structureGroup || groupForLine(item),
       };
       await repos.boqRepo.upsert(line);

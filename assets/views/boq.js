@@ -433,7 +433,7 @@ function boqTableLineRow(line, index) {
     <td class="px-2 text-slate-500 truncate cursor-pointer" title="${esc(line.feature || '')}" data-open-detail>${esc((line.feature || '').slice(0, 60))}</td>
     <td class="px-2 text-center">${esc(line.unit || '')}</td>
     <td class="px-2 text-right tabular-nums"><input type="number" step="0.01" class="w-20 text-right bg-transparent border-0 px-0 py-1" value="${line.qty || 0}" /></td>
-    <td class="px-2 text-right tabular-nums"><input type="number" step="0.01" class="w-24 text-right bg-transparent border-0 px-0 py-1 ${lineMissingPrice(line) ? 'text-amber-700 font-semibold' : ''}" value="${line.unitPrice || 0}" title="${lineMissingPrice(line) ? '综合单价为空或为 0，合价会按 0 计' : ''}" /></td>
+    <td class="px-2 text-right tabular-nums"><input type="number" step="0.01" ${line.pricingMode === 'composition' ? 'readonly' : ''} class="w-24 text-right bg-transparent border-0 px-0 py-1 ${lineMissingPrice(line) ? 'text-amber-700 font-semibold' : ''}" value="${line.unitPrice || 0}" title="${line.pricingMode === 'composition' ? '按套用定额计算' : lineMissingPrice(line) ? '综合单价待补' : ''}" /></td>
     <td class="px-2 text-right"><input type="number" step="0.001" class="w-14 text-right bg-transparent border-0 px-0 py-1" value="${line.factor || 1}" /></td>
     <td class="px-2 text-right tabular-nums font-semibold ${lineMissingPrice(line) ? 'text-amber-700' : 'text-slate-900'}" data-amount>${money(storedLineAmount(line))}</td>
     <td class="px-2 text-right"><button class="text-red-600 hover:underline text-xs" data-del="${esc(line.id)}">删除</button></td>
@@ -1143,26 +1143,22 @@ function bindRowEvents(tr, projectId) {
   const codeInp = inputs[1], qtyInp = inputs[2], priceInp = inputs[3], factorInp = inputs[4];
   const amtCell = tr.querySelector('[data-amount]');
 
-  const refresh = async () => {
-    await boqService.update(id, {
-      code: codeInp.value,
-      qty: parseFloat(qtyInp.value) || 0,
-      unitPrice: parseFloat(priceInp.value) || 0,
-      factor: parseFloat(factorInp.value) || 1,
-    });
-    const fresh = await boqRepo.all();
-    const b = fresh.find(x => x.id === id);
-    if (b) amtCell.textContent = money(storedLineAmount(b));
-    // 刷新合计
-    const lines = await boqService.listByProject(projectId);
-    const total = lines.reduce((s, b) => s + storedLineAmount(b), 0);
-    const totalCell = document.getElementById('boqTotal');
-    if (totalCell) totalCell.textContent = money(total);
+  const refresh = async patch => {
+    try {
+      const updated = await boqService.update(id, patch);
+      if (!updated || !tr.isConnected) return;
+      amtCell.textContent = money(storedLineAmount(updated));
+      if (updated.pricingMode === 'composition') priceInp.value = updated.unitPrice;
+      const lines = await boqService.listByProject(projectId);
+      const total = lines.reduce((sum, line) => sum + storedLineAmount(line), 0);
+      const totalCell = document.getElementById('boqTotal');
+      if (totalCell && tr.isConnected) totalCell.textContent = money(total);
+    } catch (error) { toast(error.message || '清单更新失败', 'error'); }
   };
-  codeInp.onchange = refresh;
-  qtyInp.onchange = refresh;
-  priceInp.onchange = refresh;
-  factorInp.onchange = refresh;
+  codeInp.onchange = () => refresh({ code: codeInp.value });
+  qtyInp.onchange = () => refresh({ qty: parseFloat(qtyInp.value) || 0 });
+  priceInp.onchange = () => refresh({ unitPrice: parseFloat(priceInp.value) || 0 });
+  factorInp.onchange = () => refresh({ factor: parseFloat(factorInp.value) || 1 });
 }
 
 async function saveDetail(id) {

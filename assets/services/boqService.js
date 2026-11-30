@@ -185,20 +185,15 @@ export const boqService = {
       if (!previous) return null;
       assertProjectEditable(await repos.projectRepo.findById(previous.projectId));
       const updated = { ...previous, ...patch };
-      if (updated.pricingMode === 'composition' && ('qty' in patch || 'pricingMode' in patch)) {
-        const relations = (await repos.projectBoqQuotaRelationRepo.byProject(previous.projectId)).filter(row => row.projectBoqLineId === id);
-        if (relations.length) {
-          const composition = calculateQuotaRelations(relations, updated.qty);
-          updated.quotaPriceStatus = composition.priceStatus;
-          updated.compositionUnitPrice = composition.unitPrice;
-          updated.unitPrice = composition.unitPrice;
-        }
-      } else if (updated.quotaItemId && 'unitPrice' in patch && patch.unitPrice !== previous.unitPrice) {
+      const priceChanged = ['qty', 'unitPrice', 'factor'].some(key => key in patch && Number(updated[key]) !== Number(previous[key]));
+      if (updated.pricingMode !== 'composition' && updated.quotaItemId && 'unitPrice' in patch && patch.unitPrice !== previous.unitPrice) {
         updated.quotaPriceStatus = quotaStatus({ priceTotal: updated.unitPrice });
       }
-      if (['qty', 'unitPrice', 'factor'].some(key => Number(updated[key]) !== Number(previous[key]) && updated[key] !== previous[key])) {
+      if (priceChanged || updated.pricingMode !== previous.pricingMode) {
         if (previous.amountRule) updated.amountRule = 'calculated';
-        updated.amount = calculateAmount(updated.qty, updated.unitPrice, updated.factor);
+        const links = updated.pricingMode === 'composition'
+          ? (await repos.projectBoqQuotaRelationRepo.byProject(previous.projectId)).filter(row => row.projectBoqLineId === id) : [];
+        repriceLine(updated, links);
       }
       updated.priceMissing = lineMissingPrice(updated);
       await repos.boqRepo.update(id, updated);
@@ -220,21 +215,28 @@ export const boqService = {
 
   /** 批量调价 */
   async batchAdjust(projectId, target, factor) {
-    const all = await boqRepo.all();
-    let count = 0;
-    for (const b of all) {
-      if (b.projectId !== projectId) continue;
-      const blob = `${b.name} ${b.feature || ''}`;
-      if (target === '全部' || target === '所有' || blob.includes(target)) {
-        b.factor = (b.factor || 1) * factor;
-        b.amount = calculateAmount(b.qty, b.unitPrice, b.factor);
-        if (b.amountRule) b.amountRule = 'calculated';
-        count++;
+    return transactRecords(async repos => {
+      assertProjectEditable(await repos.projectRepo.findById(projectId));
+      const all = await repos.boqRepo.all();
+      const lines = all.filter(line => line.projectId === projectId && (target === '全部' || target === '所有' || `${line.name} ${line.feature || ''}`.includes(target)));
+      if (!lines.length) return 0;
+      const linksByLine = new Map();
+      if (lines.some(line => line.pricingMode === 'composition')) {
+        for (const link of await repos.projectBoqQuotaRelationRepo.byProject(projectId)) {
+          if (!linksByLine.has(link.projectBoqLineId)) linksByLine.set(link.projectBoqLineId, []);
+          linksByLine.get(link.projectBoqLineId).push(link);
+        }
       }
-    }
-    await boqRepo.replaceAll(all);
-    await recomputeProjectCost(projectId);
-    return count;
+      for (const line of lines) {
+        line.factor = (line.factor || 1) * factor;
+        repriceLine(line, linksByLine.get(line.id) || []);
+        if (line.amountRule) line.amountRule = 'calculated';
+        line.priceMissing = lineMissingPrice(line);
+      }
+      await repos.boqRepo.replaceAll(all);
+      await recomputeProjectCost(projectId, repos);
+      return lines.length;
+    });
   },
 
   /** 导入 Excel 转换后的清单行 */
@@ -444,6 +446,13 @@ export const boqService = {
     };
   },
 };
+
+function repriceLine(line, links) {
+  if (line.pricingMode === 'composition' && links.length) {
+    const price = calculateQuotaRelations(links, line.qty, line.factor);
+    Object.assign(line, { unitPrice: price.unitPrice, compositionUnitPrice: price.unitPrice, quotaPriceStatus: price.priceStatus, amount: price.lineAmount });
+  } else line.amount = calculateAmount(line.qty, line.unitPrice, line.factor);
+}
 
 async function saveProjectQuota(repos, line, quota, quantityValue) {
   line.amount = calculateAmount(line.qty, line.unitPrice, line.factor);
