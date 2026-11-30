@@ -1,8 +1,9 @@
 // 报价版本服务：当前清单的不可变快照、恢复与对比
 import { dataCandidateRepo, boqRepo, projectBoqQuotaRelationRepo, projectRepo, versionRepo } from '../data/repository.js?v=6.15';
+import { lineMissingPrice } from '../utils/quotaPricing.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
 import { normalizeCurrency } from '../utils/currency.js?v=6.15';
-import { storedLineAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { storedLineAmount } from '../utils/costing.js?v=6.15';
 import { dataEngineService } from './dataEngineService.js?v=6.15';
 import { groupForLine } from './boqService.js?v=6.15';
 import { assertProjectEditable, assertProjectEditableById } from './projectLockService.js?v=6.15';
@@ -16,7 +17,7 @@ const LINE_FIELDS = [
   'resourceItemId', 'resourcePriceId', 'resourceSnapshot', 'resourcePriceSnapshot', 'resourceReferenceStatus', 'resourceReferenceNote',
   'linkedResourceItemId', 'linkedResourceSnapshot', 'linkedEquipmentLineId', 'linkedResourceReferenceStatus', 'linkedResourceReferenceNote',
   'installationResourceItemId', 'manualInstallationResourceId',
-  'pricingMode', 'compositionUnitPrice', 'quotaRelations',
+  'quotaPriceStatus', 'pricingMode', 'compositionUnitPrice', 'quotaRelations',
 ];
 
 export const versionService = {
@@ -47,7 +48,7 @@ export const versionService = {
       totalCost,
       currency: normalizeCurrency(project.currency),
       lineCount: snapshotLines.length,
-      missingPriceCount: snapshotLines.filter(line => hasMissingPrice(line.unitPrice)).length,
+      missingPriceCount: snapshotLines.filter(line => lineMissingPrice(line)).length,
       lines: snapshotLines,
     };
     await versionRepo.upsert(version);
@@ -81,7 +82,7 @@ export const versionService = {
         totalCost: currentLines.reduce((sum, line) => sum + storedLineAmount(line), 0),
         currency: normalizeCurrency(version.currency),
         lineCount: currentLines.length,
-        missingPriceCount: currentLines.filter(line => hasMissingPrice(line.unitPrice)).length,
+        missingPriceCount: currentLines.filter(line => lineMissingPrice(line)).length,
         backupOfRestoreId: version.id,
         lines: currentLines.map(line => snapshotLine(line, allQuotaRelations.filter(relation => relation.projectBoqLineId === line.id))),
       };
@@ -95,7 +96,7 @@ export const versionService = {
         ...cloneValue(relation), id: uid(), projectId: version.projectId, projectBoqLineId: id,
         sortOrder: Number.isFinite(Number(relation.sortOrder)) ? Number(relation.sortOrder) : index,
       }));
-      const line = { ...snapshotLine(source), id, restoredFromVersionId: version.id, projectId: version.projectId, priceMissing: hasMissingPrice(source.unitPrice) };
+      const line = { ...snapshotLine(source), id, restoredFromVersionId: version.id, projectId: version.projectId, priceMissing: lineMissingPrice(source) };
       delete line.quotaRelations;
       return line;
     });
@@ -199,7 +200,7 @@ function snapshotLine(line, quotaRelations = line.quotaRelations || []) {
   copy.unitPrice = Number(copy.unitPrice) || 0;
   copy.amount = storedLineAmount(line);
   copy.sourceAmount = line.sourceAmount ?? null;
-  copy.priceMissing = hasMissingPrice(copy.unitPrice);
+  copy.priceMissing = lineMissingPrice(line);
   copy.structureGroup = copy.structureGroup || groupForLine(copy);
   copy.quotaRelations = cloneValue(quotaRelations);
   copy.id = line.id || uid();

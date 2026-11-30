@@ -1,4 +1,4 @@
-import { parseQuotaUnit } from './boqQuotaRelationService.js?v=6.15';
+import { parseQuotaUnit, unitKey } from '../utils/quotaPricing.js?v=6.15';
 import { normalizeSpecialty } from '../utils/specialty.js?v=6.15';
 
 const part = value => String(value ?? '').trim().normalize('NFKC').replace(/\s+/g, ' ').toLowerCase();
@@ -6,7 +6,7 @@ const part = value => String(value ?? '').trim().normalize('NFKC').replace(/\s+/
 export function quotaIdentity(item) {
   const unit = parseQuotaUnit(part(item.unit));
   return JSON.stringify([part(normalizeSpecialty(item.specialty)), part(item.name), part(item.feature),
-    part(item.normalizedUnit || unit.normalizedUnit), Number(item.unitBase) || unit.unitBase]);
+    unitKey(unit.normalizedUnit), unit.unitBase]);
 }
 
 export function libraryIdentity(item) {

@@ -10,6 +10,7 @@ import { openReview } from './experience.js?v=6.15';
 import { fmtMoney, esc, openModal, closeModal, toast, scopedDom } from '../utils/dom.js?v=6.15';
 import { exportBOQExcel } from '../data/excel.js?v=6.15';
 import { calculateAmount, hasMissingPrice, storedLineAmount } from '../utils/costing.js?v=6.15';
+import { lineMissingPrice, quotaPrice, quotaStatus, quotaUnitsPerLineUnit } from '../utils/quotaPricing.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { archiveEligibility, archiveBlockerText } from '../services/projectWorkflow.js?v=6.15';
 import { annotateBoqResourceAuditIssues, buildBoqResourceViewModel, renderBoqResourceReference, withBoqResourcePriceMetadata } from './boqResourceReference.js?v=6.15';
@@ -100,7 +101,7 @@ export async function render(workspace = document.getElementById('workspace')) {
   const activeQuotaRelations = activeLine ? await projectBoqQuotaRelationRepo.byBoqLine(activeLine.id) : [];
   const librarySource = activeLine?.boqLibraryItemId ? await boqLibraryRepo.findById(activeLine.boqLibraryItemId) : null;
   const totalCost = boq.reduce((s, b) => s + storedLineAmount(b), 0);
-  const missingPriceCount = boq.filter(b => hasMissingPrice(b.unitPrice)).length;
+  const missingPriceCount = boq.filter(b => lineMissingPrice(b)).length;
   const selectedCount = boq.filter(b => boqState.selectedIds.has(b.id)).length;
   const selectedTotal = boq.filter(b => boqState.selectedIds.has(b.id)).reduce((s, b) => s + storedLineAmount(b), 0);
   const categories = groupByCategory(boq);
@@ -379,7 +380,7 @@ function renderBoqTableRows(lines, pageStart = 0, summaryLines = lines) {
   const closeSection = () => {
     if (!activeKey || !activeLines.length) return;
     const subtotal = activeLines.reduce((sum, line) => sum + storedLineAmount(line), 0);
-    const missing = activeLines.filter(line => hasMissingPrice(line.unitPrice)).length;
+    const missing = activeLines.filter(line => lineMissingPrice(line)).length;
     html += `<tr class="border-b border-slate-200 bg-slate-50/70 text-xs">
       <td colspan="10" class="px-3 py-2 text-right font-medium text-slate-500">分部小计${missing ? ` · <span class="text-amber-700">缺价 ${missing} 项</span>` : ''}</td>
       <td class="px-2 py-2 text-right font-semibold tabular-nums text-slate-800">${money(subtotal)}</td><td></td>
@@ -424,9 +425,9 @@ function boqTableLineRow(line, index) {
     <td class="px-2 text-slate-500 truncate cursor-pointer" title="${esc(line.feature || '')}" data-open-detail>${esc((line.feature || '').slice(0, 60))}</td>
     <td class="px-2 text-center">${esc(line.unit || '')}</td>
     <td class="px-2 text-right tabular-nums"><input type="number" step="0.01" class="w-20 text-right bg-transparent border-0 px-0 py-1" value="${line.qty || 0}" /></td>
-    <td class="px-2 text-right tabular-nums"><input type="number" step="0.01" class="w-24 text-right bg-transparent border-0 px-0 py-1 ${hasMissingPrice(line.unitPrice) ? 'text-amber-700 font-semibold' : ''}" value="${line.unitPrice || 0}" title="${hasMissingPrice(line.unitPrice) ? '综合单价为空或为 0，合价会按 0 计' : ''}" /></td>
+    <td class="px-2 text-right tabular-nums"><input type="number" step="0.01" class="w-24 text-right bg-transparent border-0 px-0 py-1 ${lineMissingPrice(line) ? 'text-amber-700 font-semibold' : ''}" value="${line.unitPrice || 0}" title="${lineMissingPrice(line) ? '综合单价为空或为 0，合价会按 0 计' : ''}" /></td>
     <td class="px-2 text-right"><input type="number" step="0.001" class="w-14 text-right bg-transparent border-0 px-0 py-1" value="${line.factor || 1}" /></td>
-    <td class="px-2 text-right tabular-nums font-semibold ${hasMissingPrice(line.unitPrice) ? 'text-amber-700' : 'text-slate-900'}" data-amount>${money(storedLineAmount(line))}</td>
+    <td class="px-2 text-right tabular-nums font-semibold ${lineMissingPrice(line) ? 'text-amber-700' : 'text-slate-900'}" data-amount>${money(storedLineAmount(line))}</td>
     <td class="px-2 text-right"><button class="text-red-600 hover:underline text-xs" data-del="${esc(line.id)}">删除</button></td>
   </tr>`;
 }
@@ -437,7 +438,7 @@ function sourceSectionKey(line = {}) {
 }
 
 function boqMobileCard(line, index) {
-  const missing = hasMissingPrice(line.unitPrice);
+  const missing = lineMissingPrice(line);
   return `<article class="boq-mobile-card ${line.id === boqState.activeId ? 'bg-teal-50/50' : 'bg-white'}">
     <div class="flex items-start gap-3"><input type="checkbox" class="mt-1 h-5 w-5 shrink-0" aria-label="选择${esc(line.name || '清单项')}" data-mobile-boq-select="${esc(line.id)}" ${boqState.selectedIds.has(line.id) ? 'checked' : ''} />
       <button type="button" class="min-w-0 flex-1 text-left" data-mobile-boq-open="${esc(line.id)}"><div class="flex items-center gap-2"><span class="text-xs text-slate-400">${index}</span>${line.sourceSectionName ? `<span class="badge badge-gray">${esc(line.sourceSectionName)}</span>` : ''}${riskBadges(line)}</div><div class="mt-1 truncate font-semibold text-slate-900">${esc(line.name || '未命名清单')}</div><div class="mt-1 truncate text-xs text-slate-500">${esc(line.code || '未编码')} · ${esc(line.feature || '未填写项目特征')}</div><div class="mt-3 grid grid-cols-3 gap-2 text-xs"><span><b class="block text-slate-400 font-normal">工程量</b><span class="mt-0.5 block tabular-nums text-slate-800">${line.qty || 0} ${esc(line.unit || '')}</span></span><span><b class="block text-slate-400 font-normal">综合单价</b><span class="mt-0.5 block tabular-nums ${missing ? 'text-amber-700' : 'text-slate-800'}">${missing ? '待补价' : money(line.unitPrice)}</span></span><span class="text-right"><b class="block text-slate-400 font-normal">合价</b><span class="mt-0.5 block tabular-nums font-semibold text-slate-900">${money(storedLineAmount(line))}</span></span></div></button><span class="material-symbols-outlined mt-8 text-slate-400" aria-hidden="true">chevron_right</span>
@@ -446,7 +447,7 @@ function boqMobileCard(line, index) {
 }
 
 function boqWorkbenchStatus(project, lines, versions, extra = {}) {
-  const missing = lines.filter(line => hasMissingPrice(line.unitPrice)).length;
+  const missing = lines.filter(line => lineMissingPrice(line)).length;
   const zeroQty = lines.filter(line => !(Number(line.qty) > 0)).length;
   const factorRisk = lines.filter(line => Number(line.factor || 1) > 1.2 || Number(line.factor || 1) < 0.8).length;
   const unmatched = lines.filter(line => line.lineType !== 'other_charge' && !line.quotaItemId).length;
@@ -762,8 +763,8 @@ function filterLines(lines) {
   const kw = boqState.keyword.trim().toLowerCase();
   return lines.filter(b => {
     if (boqState.treeGroup && classifyLineGroup(b) !== boqState.treeGroup) return false;
-    if (boqState.priceStatus === 'missing' && !hasMissingPrice(b.unitPrice)) return false;
-    if (boqState.priceStatus === 'priced' && hasMissingPrice(b.unitPrice)) return false;
+    if (boqState.priceStatus === 'missing' && !lineMissingPrice(b)) return false;
+    if (boqState.priceStatus === 'priced' && lineMissingPrice(b)) return false;
     if (boqState.riskStatus && !lineRisks(b).some(r => r.id === boqState.riskStatus)) return false;
     if (!kw) return true;
     return `${b.code || ''} ${b.name || ''} ${b.feature || ''} ${b.unit || ''}`.toLowerCase().includes(kw);
@@ -776,7 +777,7 @@ function projectTree(currentProject, lines) {
     .map(group => ({ ...group, riskCount: lines.filter(line => classifyLineGroup(line) === group.id && lineRisks(line).length).length }))
     .filter(group => group.count || String(group.id).startsWith('custom:'))
     .filter(group => !kw || `${group.label} ${group.id}`.toLowerCase().includes(kw));
-  const pricedCount = lines.filter(line => !hasMissingPrice(line.unitPrice)).length;
+  const pricedCount = lines.filter(line => !lineMissingPrice(line)).length;
   const completion = lines.length ? Math.round(pricedCount / lines.length * 100) : 0;
   return `<aside class="card p-0 overflow-hidden min-h-0 flex flex-col">
     <div class="p-4 border-b border-slate-200 bg-white">
@@ -901,7 +902,7 @@ function customGroupLabel(id) {
 
 function lineRisks(line) {
   const risks = [];
-  if (hasMissingPrice(line.unitPrice)) risks.push({ id: 'missingPrice', label: '缺单价', cls: 'badge-yellow' });
+  if (lineMissingPrice(line)) risks.push({ id: 'missingPrice', label: '缺单价', cls: 'badge-yellow' });
   if (!(Number(line.qty) > 0)) risks.push({ id: 'zeroQty', label: '工程量0', cls: 'badge-gray' });
   if (Number(line.factor || 1) > 1.2 || Number(line.factor || 1) < 0.8) risks.push({ id: 'factorRisk', label: '系数异常', cls: 'badge-red' });
   if (line.lineType !== 'other_charge' && !line.quotaItemId) risks.push({ id: 'unmatchedQuota', label: '未匹配', cls: 'badge-gray' });
@@ -961,7 +962,7 @@ function detailPanel(line, recommendations = [], librarySource = null, quotaRela
         <div class="min-w-0">
           <div class="flex items-center gap-2">
             <div class="font-semibold text-slate-800">清单明细编辑</div>
-            ${line && hasMissingPrice(line.unitPrice) ? '<span class="badge badge-yellow">缺单价</span>' : ''}
+            ${line && lineMissingPrice(line) ? '<span class="badge badge-yellow">缺单价</span>' : ''}
           </div>
           <div class="mt-1 text-xs text-slate-500 truncate" title="${esc(line?.name || '')}">${line ? `${esc(line.name || '')} · ${esc(groupLabel(classifyLineGroup(line)))}` : '选择一行后查看和编辑明细'}</div>
         </div>
@@ -1052,7 +1053,7 @@ function detailPanel(line, recommendations = [], librarySource = null, quotaRela
           </div>
         </section>
         <section data-detail-pane="relation" class="detail-pane ${activeTab === 'relation' ? '' : 'hidden'} bg-white border border-slate-200 rounded-xl p-4">
-          ${line.lineType === 'other_charge' ? `<div class="rounded border border-teal-200 bg-teal-50 px-3 py-3 text-sm text-teal-800"><div class="font-medium">其他项目费无需匹配定额</div><div class="mt-1 text-xs">该行以 Excel 汇总金额为报价依据，内部成本可在“成本测算”中单独复核。</div></div>` : `<div class="mb-3 flex items-center justify-between"><div><div class="font-medium text-slate-800">定额与资源关联</div><div class="mt-1 text-xs text-slate-500">项目内保存独立用量和价格快照，不随定额库自动变价。</div></div>${quotaRelations.length || line.quotaItemId ? `<span class="badge badge-green">${quotaRelations.length || 1} 条定额</span>` : '<span class="badge badge-yellow">未匹配</span>'}</div>${projectQuotaRelationsHtml(quotaRelations)}${renderBoqResourceReference(buildBoqResourceViewModel(line))}<div class="mt-3 grid grid-cols-1 gap-2">${recommendations.length ? recommendations.map(item => `<button data-replace-quota="${item.id}" data-cross-specialty="${item.specialtyMatch === 'cross' ? 'true' : ''}" class="rounded border ${item.specialtyMatch === 'cross' ? 'border-amber-300 bg-amber-50' : 'border-slate-200 bg-slate-50'} px-3 py-2 text-left hover:border-teal-200 hover:bg-teal-50"><div class="truncate font-medium text-slate-800">${esc(item.name || '')}</div><div class="mt-1 flex justify-between text-xs text-slate-500"><span>${esc(item.unit || '-')} · ${esc(specialtyMatchLabel(item, item.requestedSpecialty))} · 匹配 ${Number(item.score || 0).toFixed(1)}</span><span>${hasMissingPrice(item.priceTotal) ? '缺单价' : money(item.priceTotal)}</span></div></button>`).join('') : '<div class="rounded border border-dashed border-slate-200 py-5 text-center text-sm text-slate-400">暂无相似定额</div>'}</div>`}
+          ${line.lineType === 'other_charge' ? `<div class="rounded border border-teal-200 bg-teal-50 px-3 py-3 text-sm text-teal-800"><div class="font-medium">其他项目费无需匹配定额</div><div class="mt-1 text-xs">该行以 Excel 汇总金额为报价依据，内部成本可在“成本测算”中单独复核。</div></div>` : `<div class="mb-3 flex items-center justify-between"><div><div class="font-medium text-slate-800">定额与资源关联</div><div class="mt-1 text-xs text-slate-500">项目内保存独立用量和价格快照，不随定额库自动变价。</div></div>${quotaRelations.length || line.quotaItemId ? `<span class="badge badge-green">${quotaRelations.length || 1} 条定额</span>` : '<span class="badge badge-yellow">未匹配</span>'}</div>${projectQuotaRelationsHtml(quotaRelations)}${renderBoqResourceReference(buildBoqResourceViewModel(line))}<div class="mt-3 grid grid-cols-1 gap-2">${recommendations.length ? recommendations.map(item => `<button data-replace-quota="${item.id}" data-cross-specialty="${item.specialtyMatch === 'cross' ? 'true' : ''}" class="rounded border ${item.specialtyMatch === 'cross' ? 'border-amber-300 bg-amber-50' : 'border-slate-200 bg-slate-50'} px-3 py-2 text-left hover:border-teal-200 hover:bg-teal-50"><div class="truncate font-medium text-slate-800">${esc(item.name || '')}</div><div class="mt-1 flex justify-between text-xs text-slate-500"><span>${esc(item.unit || '-')} · ${esc(specialtyMatchLabel(item, item.requestedSpecialty))} · 匹配 ${Number(item.score || 0).toFixed(1)}</span><span>${quotaStatus(item) === 'missing' ? '缺单价' : money(item.priceTotal)}</span></div></button>`).join('') : '<div class="rounded border border-dashed border-slate-200 py-5 text-center text-sm text-slate-400">暂无相似定额</div>'}</div>`}
         </section>
       </div>
     </div>
@@ -1094,10 +1095,20 @@ function bindDetailActions(line, project) {
   document.getElementById('detailAiFill')?.addEventListener('click', () => showAiLineAssist(line, project));
   document.querySelectorAll('[data-replace-quota]').forEach(btn => btn.onclick = async () => {
     const crossNotice = btn.dataset.crossSpecialty === 'true' ? '该候选为跨专业定额，建议核对计价口径。\n\n' : '';
-    if (!line || !confirm(`${crossNotice}用该定额替换当前清单的名称、特征、单位和综合单价？工程量和系数会保留。`)) return;
-    await boqService.replaceQuota(line.id, btn.dataset.replaceQuota);
-    toast('已替换关联定额', 'success');
-    render();
+    if (!line) return;
+    try {
+      const quota = await quotaRepo.findById(btn.dataset.replaceQuota);
+      if (!quota?.unit) throw new Error('请先补全定额的计价单位');
+      const ratio = quotaUnitsPerLineUnit(line.unit, quota.unit);
+      let quantityInQuotaUnit;
+      if (ratio === null) {
+        quantityInQuotaUnit = prompt(`${crossNotice}原工程量 ${line.qty} ${line.unit || '（单位未填）'}。请填写换套后的工程量（${quota.unit}）`);
+        if (quantityInQuotaUnit === null) return;
+      } else if (!confirm(`${crossNotice}换套「${quota.name}」后保留工程量 ${line.qty} ${line.unit}，按 ${quotaPrice(quota) * ratio} 元/${line.unit} 计价。确认替换原定额关系？`)) return;
+      await boqService.replaceQuota(line.id, quota.id, { quantityInQuotaUnit });
+      toast('已替换关联定额', 'success');
+      render();
+    } catch (error) { toast(error.message, 'error'); }
   });
   document.getElementById('detailDelete')?.addEventListener('click', async () => {
     if (!line || !confirm('删除该清单项？')) return;
@@ -1379,7 +1390,7 @@ async function pickQuota() {
         <td class="px-2 text-gray-500 truncate" title="${esc(it.feature || '')}">${esc((it.feature || '').slice(0, 40))}</td>
         <td class="px-2">${esc(it.unit || '')}</td>
         <td class="px-2 text-right tabular-nums">
-          ${hasMissingPrice(it.priceTotal)
+          ${quotaStatus(it) === 'missing'
             ? '<span class="badge badge-yellow" title="选择后该清单合价会按 0 计">缺单价</span>'
             : money(it.priceTotal)}
         </td>
@@ -1388,7 +1399,7 @@ async function pickQuota() {
     `).join('') || `<tr><td colspan="7" class="py-6 text-center text-gray-400">无匹配</td></tr>`;
     document.querySelectorAll('[data-pick]').forEach(b => b.onclick = async () => {
       const chosen = items.find(it => it.id === b.dataset.pick);
-      if (chosen && hasMissingPrice(chosen.priceTotal) && !confirm('该定额综合单价为空或为 0，加入清单后合价会按 0 计。仍然添加？')) return;
+      if (chosen && quotaStatus(chosen) === 'missing' && !confirm('该定额综合单价为空或为 0，加入清单后合价会按 0 计。仍然添加？')) return;
       if (chosen && specialtyRank(chosen, requestedSpecialty) === 0 && requestedSpecialty && !confirm(`「${chosen.specialty}」是跨专业候选，当前专业为「${requestedSpecialty}」。请确认计价口径后继续。`)) return;
       await boqService.addFromQuota(window.__app.state.currentProjectId, b.dataset.pick, 0);
       closeModal();
@@ -1745,7 +1756,7 @@ function renderLinesTable(lines) {
             <td class="px-2 text-gray-500 truncate" title="${esc(line.feature || '')}">${esc(line.feature || '')}</td>
             <td class="px-2">${esc(line.unit || '')}</td>
             <td class="px-2 text-right tabular-nums">${fmtNumber(line.qty)}</td>
-            <td class="px-2 text-right tabular-nums">${hasMissingPrice(line.unitPrice) ? '<span class="badge badge-yellow">缺单价</span>' : money(line.unitPrice)}</td>
+            <td class="px-2 text-right tabular-nums">${lineMissingPrice(line) ? '<span class="badge badge-yellow">缺单价</span>' : money(line.unitPrice)}</td>
             <td class="px-2 text-right tabular-nums">${fmtNumber(line.factor)}</td>
             <td class="px-2 text-right tabular-nums">${money(storedLineAmount(line))}</td>
           </tr>

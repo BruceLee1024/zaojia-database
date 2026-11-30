@@ -7,27 +7,20 @@ import {
 import { uid } from '../utils/dom.js?v=6.15';
 import { quotaPriceStatus, roundMoney } from '../utils/costing.js?v=6.15';
 import { normalizeQuotaBreakdown, QUOTA_BREAKDOWN_KEYS } from '../utils/quotaBreakdown.js?v=6.15';
+import { parseQuotaUnit, quotaPrice, quotaStatus } from '../utils/quotaPricing.js?v=6.15';
+export { parseQuotaUnit } from '../utils/quotaPricing.js?v=6.15';
 
 const now = () => new Date().toISOString();
 
-export function parseQuotaUnit(unit = '') {
-  const text = String(unit || '').trim().replace(/[０-９．]/g, char => char.normalize('NFKC'));
-  const match = /^(\d+(?:\.\d+)?)\s*(.+)$/.exec(text);
-  if (!match) return { unitBase: 1, normalizedUnit: text };
-  const unitBase = Number(match[1]);
-  return { unitBase: unitBase > 0 ? unitBase : 1, normalizedUnit: match[2].trim() };
-}
-
 export function quotaSnapshot(quota = {}, overrides = {}) {
   const parsed = parseQuotaUnit(overrides.unit ?? quota.unit);
-  const price = Number(overrides.priceTotal ?? quota.priceTotal ?? 0);
+  const price = Number(overrides.priceTotal ?? quotaPrice(quota));
   return {
     id: quota.id || '', code: String(overrides.code ?? quota.code ?? '').trim(),
     name: String(overrides.name ?? quota.name ?? '').trim(), feature: String(overrides.feature ?? quota.feature ?? '').trim(),
-    unit: String(overrides.unit ?? quota.unit ?? '').trim(), unitBase: Number(overrides.unitBase || quota.unitBase || parsed.unitBase) || 1,
-    normalizedUnit: String(overrides.normalizedUnit ?? quota.normalizedUnit ?? parsed.normalizedUnit).trim(),
+    unit: String(overrides.unit ?? quota.unit ?? '').trim(), ...parsed, currency: quota.currency || 'CNY',
     priceTotal: price, breakdown: structuredCloneSafe(overrides.breakdown ?? quota.breakdown ?? {}),
-    priceStatus: quotaPriceStatus(price, overrides.priceProvided ?? true), updatedAt: quota.updatedAt || '',
+    priceStatus: overrides.priceProvided === undefined && overrides.priceTotal === undefined ? quotaStatus(quota) : quotaPriceStatus(price, overrides.priceProvided ?? true), updatedAt: quota.updatedAt || '',
   };
 }
 

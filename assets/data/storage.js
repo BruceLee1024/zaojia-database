@@ -123,10 +123,20 @@ export async function mirrorImportStores(stores, profile, receipts, previousRece
       await writeStoreToDirectory(handle, store, store === 'import_batches' ? receipts : current);
     }
     await updateManifest(handle, stores);
-    await idb.compareAndSetMany([[key, dirty.filter(store => !stores.includes(store))],
-      [cacheKey('import_batches', profile), receipts]], expected);
+    const updates = [[key, dirty.filter(store => !stores.includes(store))]];
+    if (stores.includes('import_batches')) updates.push([cacheKey('import_batches', profile), receipts]);
+    await idb.compareAndSetMany(updates, expected);
     markPendingSync(false, { stores }, profile);
   });
+}
+
+export async function syncChangedStores(stores, profile) {
+  if (await getStorageMode(profile) !== 'folder') return;
+  try {
+    await mirrorImportStores(stores, profile);
+  } catch (error) {
+    markPendingSync(true, { stores, error: error.message }, profile);
+  }
 }
 
 export async function storageGetCache(store) {

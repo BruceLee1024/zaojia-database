@@ -1217,7 +1217,8 @@ async function testVersions() {
   const { boqService } = await import('../assets/services/boqService.js?v=test-version');
   const recommendations = await boqService.recommendQuota({ name: '钢筋', feature: 'HRB400', unit: 't' });
   assert.equal(recommendations[0].id, 'q2');
-  await boqService.replaceQuota(current[0].id, 'q2');
+  await assert.rejects(() => boqService.replaceQuota(current[0].id, 'q2'), /单位无法直接换算/);
+  await boqService.replaceQuota(current[0].id, 'q2', { quantityInQuotaUnit: 10 });
   const replaced = (await repo.boqRepo.byProject('p1'))[0];
   assert.equal(replaced.quotaItemId, 'q2');
   assert.equal(replaced.unitPrice, 3000);

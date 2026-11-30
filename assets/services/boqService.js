@@ -9,7 +9,9 @@ import { createSerializedKeyCoordinator } from '../utils/requestCoordinator.js?v
 import { assertResourceAvailableForNewUse } from './resourceService.js?v=6.15';
 import { assertPriceUsableForCosting } from './resourcePriceService.js?v=6.15';
 import { assertProjectEditable, assertProjectEditableById } from './projectLockService.js?v=6.15';
-import { calculateQuotaRelations } from './boqQuotaRelationService.js?v=6.15';
+import { quotaPrice, quotaStatus, quotaUnitsPerLineUnit, lineMissingPrice } from '../utils/quotaPricing.js?v=6.15';
+import { transactRecords } from '../data/importRepository.js?v=6.15';
+import { calculateQuotaRelations, normalizeQuotaRelation, quotaSnapshot } from './boqQuotaRelationService.js?v=6.15';
 import { normalizeCurrency } from '../utils/currency.js?v=6.15';
 import { effectiveSpecialty, normalizeSpecialty, specialtyRank } from '../utils/specialty.js?v=6.15';
 
@@ -22,32 +24,20 @@ export const boqService = {
 
   /** 通过定额 id 添加一条清单 */
   async addFromQuota(projectId, quotaItemId, qty = 0) {
-    await assertProjectEditableById(projectId);
-    const [project, it] = await Promise.all([projectRepo.findById(projectId), quotaRepo.findById(quotaItemId)]);
-    if (!it) throw new Error('定额不存在');
-    assertCurrencyMatch(project?.currency, it.currency, '定额');
-    const unitPrice = it.useBreakdown
-      ? Object.values(it.breakdown || {}).reduce((a, b) => a + (+b || 0), 0)
-      : (it.priceTotal || 0);
-    const line = {
-      id: uid(),
-      projectId,
-      quotaItemId,
-      specialty: normalizeSpecialty(project?.specialty) || normalizeSpecialty(it.specialty),
-      code: '',
-      name: it.name,
-      feature: it.feature || '',
-      unit: it.unit,
-      qty,
-      factor: 1,
-      unitPrice,
-      amount: calculateAmount(qty, unitPrice, 1),
-      priceMissing: !(unitPrice > 0),
-      structureGroup: groupForQuota(it),
-    };
-    await boqRepo.upsert(line);
-    await recomputeProjectCost(projectId);
-    return line;
+    return transactRecords(async repos => {
+      const project = await repos.projectRepo.findById(projectId);
+      assertProjectEditable(project);
+      const quota = await repos.quotaRepo.findById(quotaItemId);
+      if (!quota) throw new Error('定额不存在');
+      assertCurrencyMatch(project.currency, quota.currency, '定额');
+      const line = {
+        id: uid(), projectId, quotaItemId, code: '', name: quota.name, feature: quota.feature || '',
+        specialty: normalizeSpecialty(project.specialty) || normalizeSpecialty(quota.specialty),
+        unit: quota.unit, qty, factor: 1, unitPrice: quotaPrice(quota),
+        quotaPriceStatus: quotaStatus(quota), structureGroup: groupForQuota(quota),
+      };
+      return saveProjectQuota(repos, line, quota, 1);
+    });
   },
 
   /** 自然语言添加清单（用 AI 路由前的本地匹配） */
@@ -144,9 +134,7 @@ export const boqService = {
     };
     const created = [equipmentLine];
     if (installQuota) {
-      const installPrice = installQuota.useBreakdown
-        ? Object.values(installQuota.breakdown || {}).reduce((sum, value) => sum + Number(value || 0), 0)
-        : Number(installQuota.priceTotal || 0);
+      const installPrice = quotaPrice(installQuota);
       created.push({
         id: uid(),
         projectId,
@@ -162,7 +150,7 @@ export const boqService = {
         factor: 1,
         unitPrice: installPrice,
         amount: calculateAmount(quantity, installPrice, 1),
-        priceMissing: !(installPrice > 0),
+        quotaPriceStatus: quotaStatus(installQuota), priceMissing: quotaStatus(installQuota) === 'missing',
         structureGroup: 'equipment',
       });
     }
@@ -206,7 +194,8 @@ export const boqService = {
     if (['qty', 'unitPrice', 'factor'].some(key => Number(updated[key]) !== Number(b[key]) && updated[key] !== b[key])) {
       if (b.amountRule) updated.amountRule = 'calculated';
       updated.amount = calculateAmount(updated.qty, updated.unitPrice, updated.factor);
-      updated.priceMissing = !(updated.unitPrice > 0);
+      if (updated.quotaItemId && Number(updated.unitPrice) !== Number(b.unitPrice)) updated.quotaPriceStatus = quotaStatus({ priceTotal: updated.unitPrice });
+      updated.priceMissing = lineMissingPrice(updated);
     }
     await boqRepo.update(id, updated);
     await recomputeProjectCost(updated.projectId);
@@ -358,25 +347,27 @@ export const boqService = {
       .map(x => ({ ...x.item, score: x.score, specialtyMatch: x.specialtyScore === 2 ? 'matched' : x.specialtyScore === 1 ? 'generic' : 'cross', requestedSpecialty: specialty }));
   },
 
-  async replaceQuota(lineId, quotaItemId) {
-    const [all, quota] = await Promise.all([boqRepo.all(), quotaRepo.findById(quotaItemId)]);
-    const line = all.find(b => b.id === lineId);
-    if (!line || !quota) throw new Error('清单或定额不存在');
-    const project = await projectRepo.findById(line.projectId);
-    assertCurrencyMatch(project?.currency, quota.currency, '定额');
-    const unitPrice = quota.useBreakdown
-      ? Object.values(quota.breakdown || {}).reduce((a, b) => a + (+b || 0), 0)
-      : Number(quota.priceTotal || 0);
-    return await this.update(lineId, {
-      quotaItemId: quota.id,
-      code: line.code || '',
-      name: quota.name,
-      feature: quota.feature || line.feature || '',
-      unit: quota.unit || line.unit || '',
-      unitPrice,
-      structureGroup: groupForQuota(quota),
-      quotaSpecialty: normalizeSpecialty(quota.specialty),
-      quotaSpecialtyMatch: specialtyRank(quota, effectiveSpecialty(line, project)) === 0 ? 'cross' : '',
+  async replaceQuota(lineId, quotaItemId, { quantityInQuotaUnit } = {}) {
+    return transactRecords(async repos => {
+      const [line, quota] = await Promise.all([repos.boqRepo.findById(lineId), repos.quotaRepo.findById(quotaItemId)]);
+      if (!line || !quota) throw new Error('清单或定额不存在');
+      const project = await repos.projectRepo.findById(line.projectId);
+      assertProjectEditable(project);
+      assertCurrencyMatch(project.currency, quota.currency, '定额');
+      if (!quota.unit) throw new Error('请先补全定额的计价单位');
+      const ratio = quotaUnitsPerLineUnit(line.unit, quota.unit);
+      const measured = finiteAmount(quantityInQuotaUnit);
+      if (ratio === null && (measured === null || measured < 0)) throw new Error('单位无法直接换算，请按新定额单位填写工程量');
+      const updated = {
+        ...line, quotaItemId, name: quota.name, feature: quota.feature || line.feature || '',
+        unit: ratio === null ? quota.unit : line.unit, qty: ratio === null ? measured : line.qty,
+        unitPrice: quotaPrice(quota) * (ratio ?? 1), pricingMode: 'manual', compositionUnitPrice: null,
+        amountRule: 'calculated', quotaReferenceStatus: 'active', quotaReferenceNote: '',
+        quotaPriceStatus: quotaStatus(quota), structureGroup: groupForQuota(quota),
+        quotaSpecialty: normalizeSpecialty(quota.specialty),
+        quotaSpecialtyMatch: specialtyRank(quota, effectiveSpecialty(line, project)) === 0 ? 'cross' : '',
+      };
+      return saveProjectQuota(repos, updated, quota, ratio ?? 1);
     });
   },
 
@@ -402,7 +393,7 @@ export const boqService = {
       duplicateMap.set(key, (duplicateMap.get(key) || 0) + 1);
     });
     const issues = {
-      missingPrice: lines.filter(line => hasMissingPrice(line.unitPrice)),
+      missingPrice: lines.filter(lineMissingPrice),
       zeroQty: lines.filter(line => !(Number(line.qty) > 0)),
       factorRisk: lines.filter(line => Number(line.factor || 1) > 1.2 || Number(line.factor || 1) < 0.8),
       unmatchedQuota: lines.filter(line => line.lineType !== 'other_charge' && !line.quotaItemId && !(relationsByLine.get(line.id) || []).some(row => row.quotaItemId)),
@@ -415,7 +406,7 @@ export const boqService = {
       missingFeature: lines.filter(line => line.lineType !== 'other_charge' && !String(line.feature || '').trim()),
       unitMismatch: lines.filter(line => {
         const quota = quotas.find(item => item.id === line.quotaItemId);
-        return quota?.unit && line.unit && quota.unit !== line.unit;
+        return quota?.unit && line.unit && quotaUnitsPerLineUnit(line.unit, quota.unit) === null;
       }),
       unconfirmedQuotaQuantity: lines.filter(line => (relationsByLine.get(line.id) || []).some(row => row.quantityStatus === 'needs_review')),
       priceDeviation: lines.filter(line => isMaterialPriceDeviation(line, quotas)),
@@ -448,6 +439,18 @@ export const boqService = {
     };
   },
 };
+
+async function saveProjectQuota(repos, line, quota, quantityValue) {
+  line.amount = calculateAmount(line.qty, line.unitPrice, line.factor);
+  line.priceMissing = lineMissingPrice(line);
+  const all = await repos.projectBoqQuotaRelationRepo.all();
+  const relation = normalizeQuotaRelation({ quotaItemId: quota.id, quotaSnapshot: quotaSnapshot(quota), quantityValue },
+    { scope: 'project', ownerId: line.id, projectId: line.projectId });
+  await repos.projectBoqQuotaRelationRepo.replaceAll([...all.filter(row => row.projectBoqLineId !== line.id), relation]);
+  await repos.boqRepo.upsert(line);
+  await recomputeProjectCost(line.projectId, repos);
+  return line;
+}
 
 function assertCurrencyMatch(projectCurrency, sourceCurrency, sourceLabel) {
   const projectCode = normalizeCurrency(projectCurrency);
@@ -530,7 +533,7 @@ function duplicateEquipmentInstallationLines(lines, resourcePriceMap) {
 function isMaterialPriceDeviation(line, quotas) {
   if (line.lineType === 'other_charge' || line.resourceItemId || line.pricingMode === 'composition') return false;
   const quota = quotas.find(item => item.id === line.quotaItemId);
-  const benchmark = Number(quota?.priceTotal || 0);
+  const benchmark = quota ? quotaPrice(quota) * (quotaUnitsPerLineUnit(line.unit, quota.unit) ?? 1) : 0;
   const actual = Number(line.unitPrice || 0);
   return benchmark > 0 && actual > 0 && Math.abs(actual - benchmark) / benchmark >= 0.3;
 }
