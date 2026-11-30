@@ -3,7 +3,9 @@ import { filterQuotaRows, quotaService } from '../services/quotaService.js?v=6.1
 import { boqService } from '../services/boqService.js?v=6.15';
 import { fmtMoney, esc, $, openModal, closeModal, toast, scopedDom } from '../utils/dom.js?v=6.15';
 import { exportQuotaLibraryExcel, exportQuotaTemplate } from '../data/excel.js?v=6.15&build=20260818f';
-import { finiteAmount, roundMoney } from '../utils/costing.js?v=6.15';
+import { finiteAmount, quotaPriceStatus, roundMoney } from '../utils/costing.js?v=6.15';
+import { changedQuotaFields, quotaEditValues } from '../utils/quotaEditing.js?v=6.15';
+import { getDataProfile } from '../data/storage.js?v=6.15';
 import { quotaPrice, quotaStatus } from '../utils/quotaPricing.js?v=6.15';
 import { quotaTracePanel } from './quotaTrace.js?v=6.15';
 import { BREAKDOWN_KEYS, compositionPanelShell, normalizeBreakdown, parseQuotaBreakdownInputValues } from './quotaResourceComposition.js?v=6.15';
@@ -553,7 +555,7 @@ async function removeQuota(id) {
   toast(usage.total ? `已删除，已处理 ${usage.total} 处引用` : '已删除');
 }
 
-function openQuotaForm(item, mode = 'edit') {
+function openQuotaForm(item, mode = 'edit', original = item, reviewing = false) {
   const draft = {
     ...emptyQuota(),
     ...item,
@@ -563,15 +565,19 @@ function openQuotaForm(item, mode = 'edit') {
     tags: [...(item.tags || [])],
   };
   editorState.modalItem = draft;
+  editorState.editBase = mode === 'edit' ? quotaEditValues(original) : null;
+  editorState.profile = getDataProfile();
   editorState.copyFrom = mode === 'copy' ? item.id : '';
-  editorState.previousPriceNote = mode === 'edit' ? item.priceNote || '' : '';
+  editorState.previousPriceNote = mode === 'edit' ? original.priceNote || '' : '';
   const title = mode === 'new' ? '新增定额' : mode === 'copy' ? '复制为新定额' : '编辑定额';
-  openModal(title, quotaForm(draft), `
+  const review = reviewing ? `<p class="mb-3 rounded border border-amber-200 bg-amber-50 p-3 text-sm">已载入最新记录并合并你的修改。库内单价 ${esc(editPriceText(quotaEditValues(original)))}，请核对后保存。</p>` : '';
+  openModal(title, `<div id="qf_conflict" role="alert" tabindex="-1" hidden></div>${review}${quotaForm(draft)}`, `
     <button onclick="window.__modalClose ? window.__modalClose() : document.getElementById('modal').classList.add('hidden')" class="px-3 py-1.5 text-sm border border-slate-300 bg-white text-slate-700 rounded">取消</button>
     <button id="qf_save" onclick="window.__quota.save()" class="px-3 py-1.5 text-sm brand-bg text-white rounded">保存定额</button>
   `);
   updateBreakdownSum();
-  mountQuotaResourceComposition(draft, { onApplied: syncAppliedCompositionToForm, getBaseBreakdown: captureQuotaFormBreakdown });
+  mountQuotaResourceComposition(draft, { editBase: editorState.editBase, onConflict: showQuotaEditConflict,
+    onApplied: syncAppliedCompositionToForm, getBaseBreakdown: captureQuotaFormBreakdown });
 }
 
 function openQuotaCompositionModal(item) {
@@ -579,11 +585,16 @@ function openQuotaCompositionModal(item) {
   openModal('资源组成', `<div class="text-sm text-slate-700">${compositionPanelShell(quota)}</div>`, `
     <button onclick="window.__modalClose ? window.__modalClose() : document.getElementById('modal').classList.add('hidden')" class="rounded border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-700">关闭</button>
   `);
-  mountQuotaResourceComposition(quota, { onApplied: async () => { await renderList(); } });
+  mountQuotaResourceComposition(quota, { onApplied: async () => { await renderList(); },
+    onConflict: error => { openQuotaCompositionModal(error.current); toast('库价已更新，请复核组成预览', 'error'); } });
 }
 
 function syncAppliedCompositionToForm(updated) {
   editorState.modalItem = { ...(editorState.modalItem || {}), ...updated, breakdown: normalizeBreakdown(updated.breakdown) };
+  if (editorState.editBase) {
+    const saved = quotaEditValues(updated);
+    for (const key of ['priceTotal', 'breakdown', 'useBreakdown', 'breakdownOrigin']) editorState.editBase[key] = saved[key];
+  }
   const useBreakdown = document.getElementById('qf_usebd');
   if (!useBreakdown) return;
   useBreakdown.checked = true;
@@ -930,17 +941,58 @@ async function saveFromModal() {
     for (const key of ['id', 'code', 'name', 'category', 'specialty', 'unit', 'feature', 'work', 'rule', 'priceTotal',
       'breakdown', 'useBreakdown', 'tags', 'breakdownOrigin', 'source', 'edition', 'applicableRegion', 'priceNote']) fields[key] = it[key];
     const reason = it.priceNote !== editorState.previousPriceNote ? it.priceNote : '';
-    const saved = await quotaService.save(fields, { copyFrom: editorState.copyFrom, reason });
+    const saved = await quotaService.save(fields, { copyFrom: editorState.copyFrom, reason, editBase: editorState.editBase, profile: editorState.profile });
     editorState.selectedId = saved.id;
     editorState.modalItem = null;
     closeModal();
     await render(document.getElementById('workspace'), { preserveSelection: true });
     toast('已保存', 'success');
   } catch (error) {
-    toast(error.message || '保存定额失败', 'error');
+    if (error.code === 'QUOTA_EDIT_CONFLICT') showQuotaEditConflict(error);
+    else toast(error.message || '保存定额失败', 'error');
   } finally {
     button.disabled = false;
   }
+}
+
+function editPriceText(fields) {
+  const price = fields.priceTotal === null ? '待补价' : fmtMoney(fields.priceTotal, fields.currency);
+  return [price, fields.unit].filter(Boolean).join(' / ');
+}
+
+function showQuotaEditConflict(error) {
+  const panel = document.getElementById('qf_conflict');
+  if (!panel || !editorState.editBase) return;
+  const labels = { name: '名称', category: '分类', code: '编码', specialty: '专业', unit: '计价单位', currency: '币种',
+    feature: '项目特征', work: '工作内容', rule: '计算规则', edition: '版本', applicableRegion: '地区', source: '来源',
+    priceTotal: '综合单价', priceNote: '调价依据', breakdown: '费用拆分', useBreakdown: '拆分方式', breakdownOrigin: '分项依据', tags: '标签' };
+  const latest = quotaEditValues(error.current), draft = quotaEditValues(syncModalDraft(), { draft: true });
+  panel.hidden = false;
+  panel.className = 'mb-3 rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950';
+  const priceLine = latest.priceTotal !== draft.priceTotal || latest.unit !== draft.unit || latest.currency !== draft.currency
+    ? `<p class="mt-1">最新单价 ${esc(editPriceText(latest))}，草稿单价 ${esc(editPriceText(draft))}。</p>` : '';
+  panel.innerHTML = `<strong>${esc(error.fields.map(key => labels[key] || key).join('、'))}已在其他页面修改。</strong>${priceLine}
+    <div class="mt-2 flex flex-wrap gap-3"><button type="button" data-reconcile="merge" class="underline">保留我的修改并复核</button>
+    <button type="button" data-reconcile="reload" class="underline">载入最新记录</button></div>`;
+  panel.focus();
+  panel.onclick = async event => {
+    const action = event.target.closest('[data-reconcile]')?.dataset.reconcile;
+    if (!action) return;
+    try {
+      if (getDataProfile() !== editorState.profile) throw new Error('资料库已切换，请重新打开定额');
+      const changes = changedQuotaFields(editorState.editBase, syncModalDraft());
+      const current = await quotaService.get(latest.id);
+      if (!current) throw new Error('这条定额已删除');
+      if (document.getElementById('qf_conflict') !== panel || document.getElementById('modal').classList.contains('hidden')) return;
+      if (action === 'reload') return openQuotaForm(current);
+      const merged = { ...current, ...changes };
+      if ('priceTotal' in changes) {
+        merged.priceStatus = quotaPriceStatus(changes.priceTotal);
+        merged.priceMissing = merged.priceStatus === 'missing';
+      }
+      openQuotaForm(merged, 'edit', current, true);
+    } catch (err) { toast(err.message || '读取最新定额失败', 'error'); }
+  };
 }
 
 function copySelectedQuota() {

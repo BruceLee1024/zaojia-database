@@ -17,6 +17,7 @@ import { setDataProfile } from '../assets/data/storage.js?v=6.15';
 import { createLegacyJsonBackup, createZipBackup, restoreLegacyJsonBackup, restoreZipBackup } from '../assets/services/backupService.js?v=6.15';
 
 import { quotaService } from '../assets/services/quotaService.js?v=6.15';
+import { quotaEditValues } from '../assets/utils/quotaEditing.js?v=6.15';
 import { boqService } from '../assets/services/boqService.js?v=6.15';
 import { quotaResourceService } from '../assets/services/quotaResourceService.js?v=6.15';
 import { resourcePriceService } from '../assets/services/resourcePriceService.js?v=6.15';
@@ -391,6 +392,29 @@ async function quotaEditionsAndRegions() {
   assert.deepEqual(additions.report.rows.map(r => r.status), ['created','created']);
 }
 
+async function concurrentQuotaEdits() {
+  const original = await quotaService.save({ name: '定额并行核价', unit: '100m²', priceTotal: 80, work: '', edition: '2024' });
+  const base = quotaEditValues(original);
+  await quotaService.save({ id: original.id, priceTotal: 100 }, { editBase: base });
+  const edited = await quotaService.save({ ...base, work: '基层清理' }, { editBase: base });
+  assert.deepEqual([edited.priceTotal, edited.work, edited.priceHistory.map(event => event.price)], [100, '基层清理', [80, 100]]);
+  await assert.rejects(quotaService.save({ ...base, priceTotal: 120 }, { editBase: base }), { code: 'QUOTA_EDIT_CONFLICT' });
+  await assert.rejects(quotaService.save({ ...base, unit: 'm²' }, { editBase: base }), { code: 'QUOTA_EDIT_CONFLICT' });
+  const fresh = quotaEditValues(edited);
+  await quotaService.save({ ...fresh, priceTotal: 120 }, { editBase: fresh });
+  await assert.rejects(quotaResourceService.applyComposition(original.id, { editBase: fresh }), { code: 'QUOTA_EDIT_CONFLICT' });
+  await assert.rejects(quotaResourceService.applyComposition(original.id, { expectedComposition: { material: 99, equipment: 0 } }), { code: 'QUOTA_COMPOSITION_CHANGED' });
+  const current = await quotaService.get(original.id);
+  assert.deepEqual(current.priceHistory.map(event => event.price), [80, 100, 120]);
+  const unchanged = await quotaService.save({ ...base, priceTotal: 120 }, { editBase: base });
+  assert.deepEqual(unchanged, current);
+  await quotaRepo.upsert({ id: 'old', name: '待补旧项', unit: '项', priceMissing: true, priceTotal: 0 });
+  const old = quotaEditValues(await quotaService.get('old'));
+  await quotaService.save({ ...old, priceTotal: 0 }, { editBase: old });
+  const corrected = await quotaService.save({ ...old, rule: '按项计取' }, { editBase: old });
+  assert.deepEqual([corrected.priceStatus, corrected.rule, corrected.priceHistory.length], ['zero', '按项计取', 1]);
+}
+
 async function receiptsAndRecovery() {
   await projectRepo.replaceAll([{ id:'p', name:'项目' }]);
   const a = sheetPreview(amountRows), options = {projectId:'p',batchId:'one'};
@@ -652,7 +676,7 @@ async function resourceCopiesAndBackups() {
 
 const regressionCases = {
   quotaExcelAndPriceTrace, quotaReplacementsAndLineReferences, bundleVariantsAndPriceOnlySync, resourceCopiesAndBackups,
-  amountLineageAndVersions, quotaIdentitiesAndImpact, quotaEditionsAndRegions, receiptsAndRecovery, rollbackAndUncertainty,
+  amountLineageAndVersions, quotaIdentitiesAndImpact, quotaEditionsAndRegions, concurrentQuotaEdits, receiptsAndRecovery, rollbackAndUncertainty,
   ambiguousBundleKeepsExistingRelations, resourceTransactionFailure,
   bundleParentBoundaries, conflictingMaterialCode, preserveExistingLibraryLinks, explicitZeroProjectAmount,
   resourceTemplateFieldsAndPercentage, priceValidityPeriods, bareMaterialCsv, largeHeaderGrid,

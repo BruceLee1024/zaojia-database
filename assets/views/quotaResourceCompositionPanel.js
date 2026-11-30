@@ -5,10 +5,16 @@ import { resourceService } from '../services/resourceService.js?v=6.15';
 import { esc, fmtMoney, toast } from '../utils/dom.js?v=6.15';
 import { buildCompositionPreview, buildUsageComparisonViewModel, renderCompositionPreview } from './quotaResourceComposition.js?v=6.15';
 import { createBusyActionRunner, createLatestRequestGuard } from '../utils/asyncInteraction.js?v=6.15';
+import { quotaEditValues } from '../utils/quotaEditing.js?v=6.15';
+import { getDataProfile } from '../data/storage.js?v=6.15';
 
-export async function applyCompositionFromPanel({ quota, getBaseBreakdown, service = quotaResourceService }) {
+export async function applyCompositionFromPanel({ quota, getBaseBreakdown, service = quotaResourceService, editBase, expectedComposition, profile }) {
   const baseBreakdown = getBaseBreakdown?.();
-  const updated = await service.applyComposition(quota.id, { baseBreakdown });
+  const options = { baseBreakdown };
+  if (editBase) options.editBase = editBase;
+  if (expectedComposition) options.expectedComposition = expectedComposition;
+  if (profile) options.profile = profile;
+  const updated = await service.applyComposition(quota.id, options);
   Object.assign(quota, updated);
   return updated;
 }
@@ -27,10 +33,11 @@ export function isCurrentQuotaResourcePanel({
     && expectedResourceId === currentResourceId);
 }
 
-export async function mountQuotaResourceComposition(quota, { onApplied, getBaseBreakdown } = {}) {
+export async function mountQuotaResourceComposition(quota, { onApplied, getBaseBreakdown, onConflict, editBase } = {}) {
   const container = document.getElementById('quotaResourceComposition');
   if (!container || !quota?.id) return;
-  const state = { keyword: '', selectedResourceId: '', renderGeneration: 0 };
+  const profile = getDataProfile();
+  const state = { keyword: '', selectedResourceId: '', renderGeneration: 0, editBase: editBase || quotaEditValues(quota) };
   const renderGuard = createLatestRequestGuard();
   let activeAction = null;
   const isCurrentContext = context => isCurrentQuotaResourcePanel({
@@ -44,7 +51,10 @@ export async function mountQuotaResourceComposition(quota, { onApplied, getBaseB
   const actionRunner = createBusyActionRunner({
     onBusy: busy => setPanelBusy(container, busy),
     onError: error => {
-      if (activeAction && isCurrentContext(activeAction)) toast(error.message || '资源组成操作失败', 'error');
+      if (!activeAction || !isCurrentContext(activeAction)) return;
+      if (error.code === 'QUOTA_EDIT_CONFLICT' && onConflict) return onConflict(error);
+      toast(error.message || '资源组成操作失败', 'error');
+      if (error.code === 'QUOTA_COMPOSITION_CHANGED') void render();
     },
   });
   const runAction = async action => {
@@ -73,7 +83,7 @@ export async function mountQuotaResourceComposition(quota, { onApplied, getBaseB
       }, model => {
         if (!container.isConnected || document.getElementById('quotaResourceComposition') !== container) return;
         container.innerHTML = panelHtml(model);
-        bindPanel(container, { quota, state, render, preview: model.preview, usages: model.comparisons.map(item => item.usage), onApplied, getBaseBreakdown, actionRunner, runAction });
+        bindPanel(container, { quota, state, render, profile, preview: model.preview, usages: model.comparisons.map(item => item.usage), onApplied, getBaseBreakdown, actionRunner, runAction });
         setPanelBusy(container, actionRunner.busy);
       });
     } catch (error) {
@@ -152,7 +162,12 @@ function bindPanel(container, context) {
   container.querySelector('#quotaCompositionApply')?.addEventListener('click', () => context.runAction(async () => {
     const livePreview = buildCompositionPreview({ ...context.quota, breakdown: context.getBaseBreakdown?.() || context.quota.breakdown }, context.usages);
     if (!confirm(`应用后仅更新材料费和设备费，其他分项保持不变。总价变化 ${signedMoney(livePreview.delta.total)}，确定应用？`)) return;
-    const updated = await applyCompositionFromPanel(context); await context.onApplied?.(updated); toast('资源组成已应用', 'success'); await context.render();
+    const updated = await applyCompositionFromPanel({ ...context, editBase: context.state.editBase,
+      expectedComposition: { material: livePreview.newBreakdown.材料, equipment: livePreview.newBreakdown.设备 } });
+    context.state.editBase = quotaEditValues(updated);
+    await context.onApplied?.(updated);
+    toast('资源组成已应用', 'success');
+    await context.render();
   }));
 }
 

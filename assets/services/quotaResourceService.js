@@ -2,6 +2,8 @@ import { quotaRepo, quotaResourceUsageRepo, resourceRepo } from '../data/reposit
 import { uid } from '../utils/dom.js?v=6.15';
 import { transactRecords } from '../data/importRepository.js?v=6.15';
 import { recordQuotaPrice } from '../utils/quotaPricing.js?v=6.15';
+import { assertQuotaPricingUnchanged } from '../utils/quotaEditing.js?v=6.15';
+import { getDataProfile } from '../data/storage.js?v=6.15';
 import { quotaPriceStatus } from '../utils/costing.js?v=6.15';
 import { resourcePriceService, selectUsableResourcePrice, assertPriceUsableForCosting } from './resourcePriceService.js?v=6.15';
 import { assertResourceAvailableForNewUse } from './resourceService.js?v=6.15';
@@ -112,13 +114,18 @@ export const quotaResourceService = {
     return sumUsages(usages);
   },
 
-  async applyComposition(quotaItemId, { baseBreakdown } = {}) {
+  async applyComposition(quotaItemId, { baseBreakdown, editBase, expectedComposition, profile } = {}) {
     return transactRecords(async repos => {
+      if (profile && profile !== getDataProfile()) throw new Error('资料库已切换，请重新打开定额');
       const quota = await repos.quotaRepo.findById(quotaItemId);
       if (!quota) throw new Error('定额不存在');
       assertResourceCurrency(quota);
+      if (editBase) assertQuotaPricingUnchanged(editBase, quota);
       const usages = (await repos.quotaResourceUsageRepo.all()).filter(row => row.quotaItemId === quotaItemId);
       const composition = sumUsages(usages);
+      if (expectedComposition && (composition.material !== expectedComposition.material || composition.equipment !== expectedComposition.equipment)) {
+        throw Object.assign(new Error('材料或设备的用量、价格已变化，请核对新合计后再应用'), { code: 'QUOTA_COMPOSITION_CHANGED' });
+      }
       if (baseBreakdown != null) validateBaseBreakdown(baseBreakdown);
       const breakdown = { ...normalizeQuotaBreakdown(baseBreakdown ?? quota.breakdown), 材料: composition.material, 设备: composition.equipment };
       const priceTotal = roundCost(Object.values(breakdown).reduce((sum, value) => sum + value, 0));

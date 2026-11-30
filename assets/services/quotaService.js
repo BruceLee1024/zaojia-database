@@ -8,6 +8,8 @@ import { listImportBatches, transactRecords } from '../data/importRepository.js?
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { normalizeQuotaBreakdown } from '../utils/quotaBreakdown.js?v=6.15';
 import { normalizeSpecialty } from '../utils/specialty.js?v=6.15';
+import { mergeQuotaEdit } from '../utils/quotaEditing.js?v=6.15';
+import { getDataProfile } from '../data/storage.js?v=6.15';
 
 import { quotaIdentity, quotaMatchesQualifiers, quotaImportCurrency, indexIdentities, resolveImportMatch, importFieldChanges } from './importIdentity.js?v=6.15';
 
@@ -43,20 +45,23 @@ export const quotaService = {
   async get(id) { return await quotaRepo.findById(id); },
 
   /** 创建/更新 */
-  async save(data, { copyFrom = '', reason = '' } = {}) {
+  async save(data, { copyFrom = '', reason = '', editBase, profile } = {}) {
     return transactRecords(async repos => {
+      if (profile && profile !== getDataProfile()) throw new Error('资料库已切换，请重新打开定额');
       const old = data.id ? await repos.quotaRepo.findById(data.id) : null;
       if (data.id && !old) throw new Error('定额已删除，请重新打开定额库');
       const source = copyFrom ? await repos.quotaRepo.findById(copyFrom) : null;
       if (copyFrom && !source) throw new Error('原定额已删除，无法复制');
-      const item = { ...(old || source), ...data, id: old?.id || uid(), updatedAt: new Date().toISOString() };
+      const fields = old && editBase ? mergeQuotaEdit(editBase, data, old) : data;
+      if (old && !Object.keys(fields).length) return old;
+      const item = { ...(old || source), ...fields, id: old?.id || uid(), updatedAt: new Date().toISOString() };
       if (copyFrom) { delete item.priceHistory; item.copiedFromQuotaId = copyFrom; }
       Object.assign(item, parseQuotaUnit(item.unit));
       if (!item.unitBase) throw new Error('计价基数必须大于零');
       item.breakdown = normalizeQuotaBreakdown(item.breakdown);
-      if ('priceTotal' in data) {
-        item.priceStatus = quotaPriceStatus(data.priceTotal, finiteAmount(data.priceTotal) !== null);
-        item.priceTotal = finiteAmount(data.priceTotal) ?? 0;
+      if ('priceTotal' in fields) {
+        item.priceStatus = quotaPriceStatus(fields.priceTotal, finiteAmount(fields.priceTotal) !== null);
+        item.priceTotal = finiteAmount(fields.priceTotal) ?? 0;
       } else {
         item.priceStatus = quotaStatus(item);
         item.priceTotal = quotaPrice(item);
