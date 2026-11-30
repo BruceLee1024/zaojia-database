@@ -116,10 +116,14 @@ export const boqLibraryService = {
   },
   async copy(id) {
     return transactRecords(async repos => {
-      const source = await repos.boqLibraryRepo.findById(id);
+      const all = await repos.boqLibraryRepo.all();
+      const source = all.find(item => item.id === id);
       if (!source) throw new Error('清单不存在');
       const links = await loadLibraryLinks(repos, source);
-      const clone = normalizeLibraryItem({ ...source, id: uid(), code: '', createdAt: now(), name: `${source.name}（副本）`,
+      const names = new Set(all.map(item => item.name));
+      let name = `${source.name}（副本）`;
+      for (let number = 2; names.has(name); number++) name = `${source.name}（副本 ${number}）`;
+      const clone = normalizeLibraryItem({ ...source, id: uid(), code: '', createdAt: now(), name,
         referenceCount: 0, lastReferencedAt: '', lastReferencedProjectName: '' });
       delete clone.quotaRelations;
       await storeLibraryLinks(repos, clone, links.map(link => ({ ...link, id: '' })));

@@ -103,6 +103,9 @@ async function testLegacyUnitsAndCopies() {
       { quotaItemId: quota.id, quotaSnapshot: { ...quota, priceTotal: 600 }, quantityBasis: 'total', quantityValue: 2 },
     ] });
   const copy = await boqLibraryService.copy(source.id);
+  const nextCopy = await boqLibraryService.copy(source.id);
+  assert.notEqual(nextCopy.name, copy.name);
+  await boqLibraryService.save({ id: nextCopy.id, note: '第二份可独立编辑' });
   const { quotaRelations } = await boqLibraryService.get(copy.id);
   assert.deepEqual(quotaRelations.map(r => [r.quantityBasis, r.quantityValue, r.quotaSnapshot.priceTotal]), [['per_unit', .01, 1200], ['total', 2, 600]]);
   const originals = await boqLibraryQuotaRelationRepo.byBoqLibraryItem(source.id);
