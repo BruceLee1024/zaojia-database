@@ -1163,19 +1163,25 @@ function bindRowEvents(tr, projectId) {
 
 async function saveDetail(id) {
   if (!id) return;
-  await boqService.update(id, {
-    code: document.getElementById('detailCode').value,
-    name: document.getElementById('detailName').value,
-    feature: document.getElementById('detailFeature').value,
-    unit: document.getElementById('detailUnit').value,
-    specialty: document.getElementById('detailSpecialty').value.trim(),
-    structureGroup: document.getElementById('detailStructureGroup').value,
-    qty: parseFloat(document.getElementById('detailQty').value) || 0,
-    unitPrice: parseFloat(document.getElementById('detailUnitPrice').value) || 0,
-    factor: parseFloat(document.getElementById('detailFactor').value) || 1,
-  });
-  toast('清单明细已保存', 'success');
-  render();
+  const save = document.getElementById('detailSave');
+  if (save.disabled) return;
+  save.disabled = true;
+  try {
+    await boqService.update(id, {
+      code: document.getElementById('detailCode').value,
+      name: document.getElementById('detailName').value,
+      feature: document.getElementById('detailFeature').value,
+      unit: document.getElementById('detailUnit').value,
+      specialty: document.getElementById('detailSpecialty').value.trim(),
+      structureGroup: document.getElementById('detailStructureGroup').value,
+      qty: parseFloat(document.getElementById('detailQty').value) || 0,
+      unitPrice: parseFloat(document.getElementById('detailUnitPrice').value) || 0,
+      factor: parseFloat(document.getElementById('detailFactor').value) || 1,
+    });
+    toast('清单明细已保存', 'success');
+    await render();
+  } catch (error) { toast(error.message || '清单明细保存失败', 'error'); }
+  finally { save.disabled = false; }
 }
 
 function openAiDraftDialog(project) {
@@ -1233,14 +1239,16 @@ function showAiDraftPreview(project, result) {
       const index = Number(input.dataset.aiDraftCheck);
       const row = rows[index];
       if (!row) return;
-      selected.push({ code: row.code, name: row.name, feature: row.feature, unit: row.unit, qty: Number(document.querySelector(`[data-ai-draft-qty="${index}"]`)?.value || 0), factor: 1, unitPrice: row.unitPrice, quotaItemId: row.quotaId, aiDraftSource: result.source, aiDraftCreatedAt: new Date().toISOString() });
+      selected.push({ code: row.code, name: row.name, feature: row.feature, unit: row.unit,
+        qty: Number(document.querySelector(`[data-ai-draft-qty="${index}"]`)?.value || 0), factor: 1, unitPrice: row.unitPrice,
+        quotaItemId: row.quotaId, quotaPriceStatus: row.quotaPriceStatus, aiDraftSource: result.source, aiDraftCreatedAt: new Date().toISOString() });
     });
     if (!selected.length) { toast('请至少勾选一条清单', 'error'); return; }
     const button = event.currentTarget;
     button.disabled = true;
     button.textContent = '写入中…';
     try {
-      const imported = await boqService.importLines(project.id, selected, { mode: 'append' });
+      const imported = await boqService.importLines(project.id, selected, { mode: 'append', expectedCurrency: project.currency || 'CNY' });
       closeModal();
       toast(`已写入 ${imported.success} 条 AI 清单草稿，请复核工程量和价格`, 'success');
       render();
@@ -1302,10 +1310,12 @@ async function showAiLineAssist(line, project) {
       toast('请选择要应用的建议', 'error');
       return;
     }
-    await boqService.update(line.id, patch);
-    closeModal();
-    toast('AI 建议已应用，请复核后保存版本', 'success');
-    render();
+    try {
+      await boqService.update(line.id, patch, { expectedCurrency: project?.currency || 'CNY' });
+      closeModal();
+      toast('AI 建议已应用，请复核后保存版本', 'success');
+      render();
+    } catch (error) { toast(error.message || 'AI 建议应用失败', 'error'); }
   };
 }
 
@@ -1314,7 +1324,7 @@ async function showAiMissingPrices(projectId) {
   const result = await suggestMissingPrices(lines);
   const rows = result.suggestions || [];
   if (!rows.length) {
-    toast('当前项目没有缺单价清单', 'success');
+    toast(result.summary, 'info');
     return;
   }
   const before = lines.reduce((sum, line) => sum + storedLineAmount(line), 0);
@@ -1350,18 +1360,23 @@ async function showAiMissingPrices(projectId) {
     <button onclick="window.__modalClose ? window.__modalClose() : document.getElementById('modal').classList.add('hidden')" class="px-3 py-1.5 text-sm border rounded">取消</button>
     <button id="aiPriceApply" class="px-3 py-1.5 text-sm brand-bg text-white rounded">应用选中建议</button>
   `);
-  document.getElementById('aiPriceApply').onclick = async () => {
+  document.getElementById('aiPriceApply').onclick = async event => {
     const selected = Array.from(document.querySelectorAll('[data-ai-price]:checked')).map(input => rows[Number(input.dataset.aiPrice)]).filter(Boolean);
     if (!selected.length) {
       toast('请选择要应用的补价建议', 'error');
       return;
     }
-    for (const row of selected) {
-      await boqService.update(row.lineId, { unit: row.unit, unitPrice: Number(row.suggestedPrice || 0) });
-    }
-    closeModal();
-    toast(`已应用 ${selected.length} 条 AI 补价建议`, 'success');
-    render();
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      for (const row of selected) {
+        await boqService.update(row.lineId, { unit: row.unit, unitPrice: Number(row.suggestedPrice || 0) }, { expectedCurrency: row.currency });
+      }
+      closeModal();
+      toast(`已应用 ${selected.length} 条 AI 补价建议`, 'success');
+      render();
+    } catch (error) { toast(error.message || '补价建议应用失败', 'error'); }
+    finally { button.disabled = false; }
   };
 }
 
@@ -1612,13 +1627,19 @@ async function manageVersions(projectId) {
     openReview({ projectId, versionId: btn.dataset.reviewVer, sourceType: 'version_saved' });
   });
   document.querySelectorAll('[data-restore-ver]').forEach(btn => btn.onclick = async () => {
+    if (btn.disabled) return;
     const version = await versionService.get(btn.dataset.restoreVer);
     if (!version) return;
     if (!confirm(`恢复「${version.name}」会覆盖当前项目清单，但不会删除任何历史版本。确定恢复？`)) return;
-    const result = await versionService.restore(version.id);
-    closeModal();
-    toast(`已恢复 ${result.restoredCount} 条清单，当前总价 ${money(result.totalCost)}${result.backup ? '；已自动备份恢复前工作稿' : ''}`, 'success');
-    render();
+    btn.disabled = true;
+    try {
+      const result = await versionService.restore(version.id);
+      closeModal();
+      toast(`已恢复 ${result.restoredCount} 条清单，当前总价 ${money(result.totalCost)}${result.backup ? '，已备份恢复前工作稿' : ''}`, 'success');
+      await render();
+    } catch (error) {
+      toast(`恢复失败：${error.message || '请重试'}`, 'error');
+    } finally { btn.disabled = false; }
   });
   document.querySelectorAll('[data-del-ver]').forEach(btn => btn.onclick = async () => {
     if (!confirm('删除该报价版本？此操作不会影响当前清单。')) return;

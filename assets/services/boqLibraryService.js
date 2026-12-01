@@ -3,16 +3,59 @@ import { boqLibraryQuotaRelationRepo, boqLibraryRepo, quotaRepo } from '../data/
 import { parseExcel, rowToBoqLibraryItem } from '../data/excel.js?v=6.15&build=20261127r1';
 import { finiteAmount } from '../utils/costing.js?v=6.15';
 import { transactRecords } from '../data/importRepository.js?v=6.15';
+import { getDataProfile } from '../data/storage.js?v=6.15';
 import { assertProjectEditable } from './projectLockService.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
 import { groupForLine, recomputeProjectCost } from './boqService.js?v=6.15';
 import { boqQuotaRelationService, calculateQuotaRelations, normalizeQuotaRelation, defaultQuotaLink, libraryQuotaLinks, loadLibraryLinks, storeLibraryLinks, storeProjectLinks } from './boqQuotaRelationService.js?v=6.15';
 import { normalizeCurrency } from '../utils/currency.js?v=6.15';
+import { readBoqLibrarySnapshot } from '../data/boqLibraryWorkbook.js?v=6.15';
 
-import { indexIdentities, libraryIdentity, resolveImportMatch, importFieldChanges } from './importIdentity.js?v=6.15';
+import { indexIdentities, libraryIdentity, quotaFileIdentity, resolveImportMatch, importFieldChanges } from './importIdentity.js?v=6.15';
 
 const now = () => new Date().toISOString();
 const clean = value => String(value ?? '').trim();
+const editableFields = ['code', 'name', 'feature', 'unit', 'defaultQty', 'major', 'scope', 'structureGroup', 'source', 'version', 'status', 'note'];
+const pricingFields = ['unit', 'defaultQty', 'quotaRelations'];
+const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+
+function editableValues(item) {
+  const normalized = normalizeLibraryItem(item);
+  return Object.fromEntries(editableFields.map(key => [key, normalized[key]]));
+}
+
+function comparableLinks(links = []) {
+  return links.map(({ updatedAt, createdAt, ...link }) => link);
+}
+
+function mergeLibraryEdit(base, draft, current, currentLinks) {
+  if (base.id !== current.id) throw new Error('清单记录已切换，请重新打开');
+  const before = { ...editableValues(base), quotaRelations: comparableLinks(base.quotaRelations) };
+  const latest = { ...editableValues(current), quotaRelations: comparableLinks(currentLinks) };
+  const submitted = editableValues({ ...base, ...draft });
+  const requested = { ...submitted, quotaRelations: Array.isArray(draft.quotaRelations) ? comparableLinks(draft.quotaRelations) : before.quotaRelations };
+  const changed = Object.keys(requested).filter(key => !same(requested[key], before[key]) && !same(requested[key], latest[key]));
+  const guarded = changed.some(key => pricingFields.includes(key)) ? [...new Set([...changed, ...pricingFields])] : changed;
+  if (guarded.some(key => !same(latest[key], before[key]) && !same(latest[key], requested[key]))) {
+    throw Object.assign(new Error('这条清单的字段或套用关系已更新，请载入最新清单后核对'), { code: 'BOQ_LIBRARY_EDIT_CONFLICT' });
+  }
+  return Object.fromEntries(changed.map(key => [key, key === 'quotaRelations' ? draft.quotaRelations : submitted[key]]));
+}
+
+function importSnapshotLink(link, quotasById, quotas) {
+  const snapshot = link.quotaSnapshot;
+  const byId = quotasById.get(link.quotaItemId || snapshot.id);
+  const matches = !byId && link.referenceStatus !== 'snapshot' ? quotas.filter(quota =>
+    quotaFileIdentity(quota) === quotaFileIdentity({ ...snapshot, specialty: snapshot.specialty ?? quota.specialty })) : [];
+  const quota = byId || (matches.length === 1 ? matches[0] : null);
+  const referenceStatus = link.referenceStatus === 'missing' ? 'missing' : quota ? 'active' : 'snapshot';
+  return { ...link, id: '', quotaItemId: quota?.id || '', quotaSnapshot: { ...snapshot, id: quota?.id || '' }, referenceStatus };
+}
+
+function snapshotImpact({ quotaItemId, quotaSnapshot, quantityBasis, quantityValue, quantityStatus, adjustmentFactor, referenceStatus }) {
+  const { id, updatedAt, ...quoted } = quotaSnapshot || {};
+  return { quotaItemId, quoted, quantityBasis, quantityValue, quantityStatus, adjustmentFactor, referenceStatus };
+}
 
 export function normalizeLibraryItem(item = {}, { preserveCreatedAt = false } = {}) {
   const quotaItemIds = Array.isArray(item.quotaItemIds)
@@ -78,12 +121,17 @@ export const boqLibraryService = {
   async options(field) {
     return [...new Set((await boqLibraryRepo.all()).map(item => clean(item[field])).filter(Boolean))].sort();
   },
-  async save(data) {
+  async save(data, { editBase, profile } = {}) {
     return transactRecords(async repos => {
+      if (profile && profile !== getDataProfile()) throw new Error('资料库已切换，请重新打开清单');
       const all = await repos.boqLibraryRepo.all();
       const old = data.id ? all.find(item => item.id === data.id) : null;
       if (data.id && !old) throw new Error('清单已删除');
-      const item = normalizeLibraryItem({ ...old, ...data, id: data.id || uid() });
+      const previous = old && (editBase || Array.isArray(data.quotaRelations) || Array.isArray(data.quotaItemIds))
+        ? await loadLibraryLinks(repos, old) : [];
+      const fields = old && editBase ? mergeLibraryEdit(editBase, data, old, previous) : data;
+      if (old && !Object.keys(fields).length) return old;
+      const item = normalizeLibraryItem({ ...old, ...fields, id: data.id || uid() });
       if (!item.name || !item.unit) throw new Error('请填写清单名称和单位');
       const duplicate = findDuplicateLibraryItem(all, item, item.id);
       if (duplicate) throw new Error(`已存在相同清单：${duplicate.code || duplicate.name}`);
@@ -91,10 +139,9 @@ export const boqLibraryService = {
       if (old) {
         for (const field of ['createdAt', 'referenceCount', 'lastReferencedAt', 'lastReferencedProjectName']) item[field] = old[field];
       }
-      if (Array.isArray(data.quotaRelations) || Array.isArray(data.quotaItemIds)) {
+      if (Array.isArray(fields.quotaRelations) || Array.isArray(fields.quotaItemIds)) {
         const quotas = new Map((await repos.quotaRepo.all()).map(row => [row.id, row]));
-        const previous = old ? await loadLibraryLinks(repos, old) : [];
-        const links = Array.isArray(data.quotaRelations) ? data.quotaRelations.map(link => {
+        const links = Array.isArray(fields.quotaRelations) ? fields.quotaRelations.map(link => {
           const quota = quotas.get(link.quotaItemId);
           const base = defaultQuotaLink(item, quota, link.quotaItemId);
           const provided = finiteAmount(link.quantityValue) !== null;
@@ -103,7 +150,7 @@ export const boqLibraryService = {
             quantityValue: provided ? Number(link.quantityValue) : base.quantityValue,
             quantityStatus: link.quantityStatus || (provided ? 'confirmed' : base.quantityStatus),
             quantityOrigin: link.quantityOrigin || (provided ? 'manual' : base.quantityOrigin),
-            referenceStatus: quota ? link.referenceStatus || 'active' : 'missing' };
+            referenceStatus: quota ? link.referenceStatus || 'active' : link.referenceStatus === 'snapshot' && !link.quotaItemId ? 'snapshot' : 'missing' };
         }) : item.quotaItemIds.flatMap(id => {
           const matches = previous.filter(row => row.quotaItemId === id);
           return matches.length ? matches : [defaultQuotaLink(item, quotas.get(id), id)];
@@ -153,10 +200,12 @@ export const boqLibraryService = {
     const [originalItems, quotas, originalRelations] = await Promise.all([repos.boqLibraryRepo.all(), repos.quotaRepo.all(), repos.boqLibraryQuotaRelationRepo.all()]);
     const items = originalItems.map(item => ({ ...item }));
     const byIdentity = indexIdentities(items, libraryIdentity);
+    const quotasById = new Map(quotas.map(quota => [quota.id, quota]));
     const updatedRelations = new Map();
     const result = { total: rows.length, success: 0, added: 0, updated: 0, skipped: 0, failed: 0, warnings: [], rows: [] };
     rows.forEach((raw, index) => {
-      const item = normalizeLibraryItem(raw);
+      const { quotaRelations, quotaRelationData, ...fields } = raw;
+      const item = normalizeLibraryItem(fields);
       const location = `${raw.sheetName ? `${raw.sheetName} · ` : ''}第 ${raw.sourceRowNumber || index + 2} 行`;
       const issues = [];
       if (!item.name || !item.unit) {
@@ -166,10 +215,20 @@ export const boqLibraryService = {
         result.rows.push({ index, status: 'error', issues: [{ severity: 'error', message }] });
         return;
       }
-      const quotaRefs = raw.quotaRefs || raw.quotaItemIds || [];
+      const snapshots = readBoqLibrarySnapshot(quotaRelations ?? quotaRelationData);
+      if (snapshots === null) {
+        result.failed++;
+        result.rows.push({ index, status: 'error', issues: [{ severity: 'error', message: '清单计价快照缺失或损坏，请重新导出原清单后导入' }] });
+        return;
+      }
+      const importedLinks = snapshots?.map(link => importSnapshotLink(link, quotasById, quotas));
+      const detached = importedLinks?.filter(link => link.referenceStatus === 'snapshot').length;
+      if (detached) issues.push({ severity: 'warning', code: 'detached_quota_snapshots',
+        message: `${detached} 条套用未匹配到本库唯一定额，已保留表内计价快照` });
+      const quotaRefs = importedLinks ? [] : raw.quotaRefs || raw.quotaItemIds || [];
       const refs = (Array.isArray(quotaRefs) ? quotaRefs : clean(quotaRefs).split(/[，,;；\s]+/)).map(clean).filter(Boolean);
       const matched = refs.map(ref => {
-        const byId = quotas.find(quota => quota.id === ref);
+        const byId = quotasById.get(ref);
         if (byId) return byId;
         const codes = quotas.filter(quota => quota.code === ref);
         const matches = codes.length ? codes : quotas.filter(quota => quota.name === ref);
@@ -197,8 +256,10 @@ export const boqLibraryService = {
         result.rows.push({ index, status: 'skipped', targetId: existing.id, alternatives: match.alternatives, issues: [...issues, { severity: 'warning', message }] });
         return;
       }
-      const replaceRelations = refs.length > 0 && !unmatched.length;
-      item.quotaItemIds = replaceRelations ? [...new Set(matched.map(quota => quota.id))] : existing?.quotaItemIds || [];
+      const replaceRelations = Boolean(importedLinks) || (refs.length > 0 && !unmatched.length);
+      item.quotaItemIds = replaceRelations
+        ? [...new Set((importedLinks ? importedLinks.map(link => link.quotaItemId) : matched.map(quota => quota.id)).filter(Boolean))]
+        : existing?.quotaItemIds || [];
       if (existing) {
         for (const key of ['referenceCount', 'lastReferencedAt', 'lastReferencedProjectName', 'status']) item[key] = existing[key] ?? item[key];
       }
@@ -206,17 +267,23 @@ export const boqLibraryService = {
       if (existing) { Object.assign(existing, { ...item, id: existing.id, createdAt: existing.createdAt }); result.updated++; }
       else { item.id = uid(); items.push(item); byIdentity.set(identity, [item]); result.added++; }
       const owner = existing || item;
+      let snapshotChanges;
       if (replaceRelations) {
         const oldRelations = updatedRelations.get(owner.id) || originalRelations.filter(row => row.boqLibraryItemId === owner.id);
         const retained = oldRelations.filter(row => item.quotaItemIds.includes(row.quotaItemId));
         const uniqueQuotas = new Map(matched.map(quota => [quota.id, quota]));
         const added = [...uniqueQuotas.values()].filter(quota => !retained.some(row => row.quotaItemId === quota.id))
           .map((quota, index) => normalizeQuotaRelation(defaultQuotaLink(owner, quota), { ownerId: owner.id, order: retained.length + index }));
-        const nextRelations = [...retained, ...added];
+        const nextRelations = importedLinks ? importedLinks.map((link, order) =>
+          normalizeQuotaRelation({ ...link, boqLibraryItemId: owner.id, sortOrder: order }, { ownerId: owner.id, order })) : [...retained, ...added];
+        if (importedLinks) snapshotChanges = {
+          before: oldRelations.map(snapshotImpact),
+          after: nextRelations.map(snapshotImpact),
+        };
         updatedRelations.set(owner.id, nextRelations);
       }
       result.success++;
-      result.rows.push({ index, status: existing ? 'updated' : 'created', targetId: owner.id, alternatives: match.alternatives, changes, issues });
+      result.rows.push({ index, status: existing ? 'updated' : 'created', targetId: owner.id, alternatives: match.alternatives, changes, issues, snapshotChanges });
     });
     const relations = originalRelations.filter(row => !updatedRelations.has(row.boqLibraryItemId)).concat([...updatedRelations.values()].flat());
     try {

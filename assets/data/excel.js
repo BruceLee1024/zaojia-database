@@ -6,7 +6,9 @@ import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { quotaPrice, quotaStatus } from '../utils/quotaPricing.js?v=6.15';
 import { calculateAmount, storedLineAmount } from '../utils/costing.js?v=6.15';
 import { normalizeImportHeader } from '../services/importMappingService.js?v=6.15&build=20261127r1';
-import { getImportSchema, normalizeImportNumber } from '../services/importSchemaService.js?v=6.15&build=20261127r1';
+import { getImportSchema, hasImportNumber, importCurrencyMarkers, normalizeImportNumber, stripImportCurrency } from '../services/importSchemaService.js?v=6.15&build=20261127r1';
+import { quotaImportCurrency } from '../services/importIdentity.js?v=6.15';
+import { BOQ_SNAPSHOT_COLUMN, BOQ_SNAPSHOT_SHEET, packBoqLibrarySnapshots, unpackBoqLibrarySnapshots } from './boqLibraryWorkbook.js?v=6.15';
 import { detectImportRegions } from './importEngine.js?v=6.15&build=20261127r1';
 import { ensureXlsx } from '../utils/vendorLoader.js?v=6.15&build=20261117b';
 
@@ -111,7 +113,7 @@ export async function parseImportFile(file, options = {}) {
     fileName,
     fileType: extension,
     size: Number(file.size || buffer.byteLength || 0),
-    sheets,
+    sheets: unpackBoqLibrarySnapshots(sheets),
     warnings: [...new Set(warnings)],
     csv: csvMeta,
   };
@@ -361,8 +363,13 @@ export function detectRowKind(row) {
 
 /** 把 Excel 行转成 quota_item */
 export function rowToQuotaItem(row) {
-  const rawPrice = row['综合单价'];
-  const amount = normalizeImportNumber(rawPrice, { fallback: null });
+  const priceColumn = Object.keys(row).find(key => ['综合单价', '清单单价', '单价'].includes(stripImportCurrency(key).replace(/[()（）\[\]\s]/g, '')));
+  const rawPrice = row[priceColumn];
+  const amount = normalizeImportNumber(rawPrice, { fallback: null, allowPercent: false });
+  const currencyCell = firstValue(row, ['币种','货币','货币代码']);
+  const currencies = new Set([...importCurrencyMarkers(priceColumn), ...importCurrencyMarkers(rawPrice)]);
+  if (currencyCell !== '') currencies.add(quotaImportCurrency(currencyCell));
+  const [currency = 'CNY'] = currencies;
   const { name, feature } = splitNameFeature(row);
   const breakdown = {};
   for (const key of QUOTA_BREAKDOWN_HEADERS) {
@@ -379,10 +386,11 @@ export function rowToQuotaItem(row) {
     rule:     row['工程量计算规则'] || '',
     unit:     firstValue(row, ['单位', '计量单位']),
     priceTotal: amount ?? 0, priceProvided: amount !== null, priceMissing: amount === null,
+    invalidPrice: hasImportNumber(rawPrice) && amount === null, invalidCurrency: currencies.size > 1 || !currency || !quotaImportCurrency(currency),
     useBreakdown: row['启用人材机拆分'] == null || row['启用人材机拆分'] === '' ? undefined : ['是', 'true', '1', '启用'].includes(String(row['启用人材机拆分']).trim().toLowerCase()),
     breakdown,
     tags: row['关键词标签'] ? String(row['关键词标签']).split(/[,，]/).map(item => item.trim()).filter(Boolean) : undefined,
-    source: row['定额来源'], applicableRegion: firstValue(row, ['适用地区','地区']), edition: firstValue(row, ['定额版本','定额版次','版次','版本']), currency: firstValue(row, ['币种','货币','货币代码']),
+    source: row['定额来源'], applicableRegion: firstValue(row, ['适用地区','地区']), edition: firstValue(row, ['定额版本','定额版次','版次','版本']), currency,
     priceNote: row['调价依据'], breakdownOrigin: row['分项依据'],
   };
 }
@@ -419,6 +427,7 @@ export function rowToBoqLibraryItem(row) {
     scope: firstValue(row, ['适用范围']),
     structureGroup: firstValue(row, ['结构分组', '费用分类']),
     quotaRefs: firstValue(row, ['关联定额编码', '关联定额', '定额编码']),
+    quotaRelationData: row[BOQ_SNAPSHOT_COLUMN],
     source: firstValue(row, ['来源']),
     version: firstValue(row, ['版本']),
     note: firstValue(row, ['备注']),
@@ -633,10 +642,13 @@ export async function exportBoqLibraryExcel(items = [], { fileName } = {}) {
   const XLSX = await ensureXlsx();
   const rows = boqLibraryExportRows(items);
   if (!rows.length) throw new Error('当前清单库没有可导出的条目');
-  const ws = XLSX.utils.aoa_to_sheet([BOQ_LIBRARY_EXPORT_HEADERS, ...rows]);
-  ws['!cols'] = [14, 18, 26, 48, 10, 14, 24, 16, 26, 14, ...QUOTA_BREAKDOWN_HEADERS.map(() => 12), 16, 10, 30].map(wch => ({ wch }));
+  const { summary, detail } = packBoqLibrarySnapshots(BOQ_LIBRARY_EXPORT_HEADERS, rows, items);
+  const ws = XLSX.utils.aoa_to_sheet(summary);
+  ws['!cols'] = [...[14, 18, 26, 48, 10, 14, 24, 16, 26, 14, ...QUOTA_BREAKDOWN_HEADERS.map(() => 12), 16, 10, 30].map(wch => ({ wch })), { hidden: true }];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, '清单库');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(detail), BOQ_SNAPSHOT_SHEET);
+  wb.Workbook = { Sheets: [{ Hidden: 0 }, { Hidden: 1 }] };
   XLSX.writeFile(wb, fileName || `清单库-${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
 

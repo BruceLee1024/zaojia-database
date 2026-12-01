@@ -1,6 +1,6 @@
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { buildImportColumnMapping } from './importMappingService.js?v=6.15&build=20261127r1';
-import { getImportSchema, normalizeImportNumber, normalizeImportValue } from './importSchemaService.js?v=6.15&build=20261127r1';
+import { getImportSchema, hasImportNumber, importCurrencyMarkers, normalizeImportNumber, normalizeImportValue } from './importSchemaService.js?v=6.15&build=20261127r1';
 import { boqService } from './boqService.js?v=6.15';
 import { boqLibraryService } from './boqLibraryService.js?v=6.15&build=20261127r1';
 import { quotaService } from './quotaService.js?v=6.15&build=20261117c';
@@ -12,6 +12,7 @@ import { groupBundleRows, importBoqQuotaBundle, normalizeBundleLayer } from './b
 import { calculateAmount, hasMissingPrice } from '../utils/costing.js?v=6.15';
 import { QUOTA_COST_FIELDS } from '../utils/quotaBreakdown.js?v=6.15';
 import { parseQuotaUnit } from '../utils/quotaPricing.js?v=6.15';
+import { readBoqLibrarySnapshot } from '../data/boqLibraryWorkbook.js?v=6.15';
 
 import { indexIdentities, quotaIdentity, quotaFileIdentity, quotaMatchesQualifiers, quotaImportCurrency, libraryIdentity } from './importIdentity.js?v=6.15';
 
@@ -21,6 +22,8 @@ export function analyzeImport(regions = [], {
   const schema = getImportSchema(targetType);
   const resourceImport = targetType === 'material' || targetType === 'equipment';
   const bundleImport = targetType === 'boq_quota_bundle';
+  const quotaImport = bundleImport || targetType === 'quota';
+  const verifyNumbers = quotaImport || targetType === 'project_boq';
   const selected = new Set(selectedRegionIds || regions.map(region => region.id));
   const analyzedRegions = [];
   const outputRows = [];
@@ -40,6 +43,11 @@ export function analyzeImport(regions = [], {
       sourceType: regionFixed[field.key] !== undefined ? 'fixed' : mapping[field.key] ? 'column' : 'none',
       fixedValue: regionFixed[field.key] ?? '',
     }]));
+    const moneyHeaders = new Map(schema.fields.filter(field => field.kind === 'money').map(field => {
+      const state = fieldState[field.key];
+      const label = region.columns.find(column => column.id === state.source)?.displayName;
+      return [field.key, state.sourceType === 'column' ? importCurrencyMarkers(label) : []];
+    }));
     const inheritedContext = {};
     const hierarchyContext = {
       unitName: detectSourceUnitName(region),
@@ -83,21 +91,26 @@ export function analyzeImport(regions = [], {
       if (sourceRow.kind !== 'detail' && !bundleDetail) return;
       const values = {};
       const provided = {};
+      const currencies = new Set();
       schema.fields.forEach(field => {
         const state = fieldState[field.key];
-        if ((resourceImport || targetType === 'quota' || bundleImport) && state.sourceType === 'none') return;
+        if ((resourceImport || quotaImport) && state.sourceType === 'none') return;
         let raw = state.sourceType === 'fixed' ? state.fixedValue : state.source ? sourceRow.values[state.source] : '';
         if (field.inheritContext && (raw === '' || raw === null || raw === undefined)) raw = inheritedContext[field.key] ?? '';
+        const numeric = verifyNumbers && ['number', 'money'].includes(field.kind);
+        if (verifyNumbers && field.kind === 'money') {
+          for (const code of [...moneyHeaders.get(field.key), ...importCurrencyMarkers(raw)]) currencies.add(code);
+        }
         provided[field.key] = resourceImport && field.key === 'unitPrice'
           ? hasResourceImportPrice(raw)
-          : raw !== '' && raw !== null && raw !== undefined;
-        if ((targetType === 'quota' || bundleImport) && !provided[field.key]) return;
+          : numeric ? hasImportNumber(raw) : raw !== '' && raw !== null && raw !== undefined;
+        if (quotaImport && !provided[field.key]) return;
         const input = resourceImport && field.key === 'taxRate' ? String(raw ?? '') : raw;
-        values[field.key] = (targetType === 'project_boq' && field.key === 'amount') || ((targetType === 'quota' || bundleImport) && ['number','money'].includes(field.kind))
-          ? normalizeImportNumber(input, { fallback: null })
+        values[field.key] = numeric
+          ? normalizeImportNumber(input, { fallback: null, allowPercent: false })
           : normalizeImportValue(input, field.kind);
       });
-      const normalized = normalizeTargetRow(values, targetType, amountRule, { regionKind, provided });
+      const normalized = normalizeTargetRow(values, targetType, amountRule, { regionKind, provided, currencies });
       if (targetType === 'project_boq') {
         const sectionCode = hierarchyContext.sectionCode || normalized.sourceSectionCode || '';
         const sectionName = hierarchyContext.sectionName || normalized.sourceSectionName || '';
@@ -360,16 +373,18 @@ export function mergeCommitRows(previewRows = [], domainResult = {}, targetType 
 }
 
 function normalizeTargetRow(values, targetType, amountRule, context = {}) {
+  if (context.provided.currency) context.currencies.add(quotaImportCurrency(values.currency));
+  if (context.currencies.size) {
+    const [currency] = context.currencies;
+    if (context.currencies.size !== 1 || !currency || !quotaImportCurrency(currency)) values.invalidCurrency = true;
+    else values.currency = currency;
+  }
   if (targetType === 'quota' || targetType === 'boq_quota_bundle') {
     const breakdown = {};
     for (const [key, label] of Object.entries(QUOTA_COST_FIELDS)) {
       if (context.provided[key]) breakdown[label] = values[key];
     }
     values = { ...values, breakdown };
-    if (context.provided.currency) {
-      values.currency = quotaImportCurrency(values.currency);
-      if (!values.currency) values.invalidCurrency = true;
-    }
     const parsed = parseQuotaUnit(values.unit);
     if (values.unitBase > 0 && parsed.unitBase === 1 && values.unitBase !== 1) values.unit = String(values.unitBase) + parsed.normalizedUnit;
     const conflictingBase = parsed.unitBase !== 1 && parsed.unitBase !== values.unitBase;
@@ -379,20 +394,22 @@ function normalizeTargetRow(values, targetType, amountRule, context = {}) {
   if (targetType === 'boq_quota_bundle') {
     return {
       ...values, layer: values.layer || '', rowKind: normalizeBundleLayer(values.layer), qty: Number(values.qty || 0),
-      unitPrice: Number(values.unitPrice || 0), amount: Number(values.amount || 0),
+      unitPrice: Number(values.unitPrice || 0), amount: values.amount ?? null,
       qtyProvided: Boolean(context.provided?.qty), invalidQty: context.provided?.qty && values.qty === null,
       unitPriceProvided: Boolean(context.provided?.unitPrice), invalidUnitPrice: context.provided?.unitPrice && values.unitPrice === null,
+      invalidPrice: context.provided.amount && values.amount === null,
     };
   }
   if (targetType === 'project_boq') {
     const split = splitNameFeature(values.name, values.feature);
+    const currency = { ...(values.currency ? { sourceCurrency: values.currency } : {}), invalidCurrency: values.invalidCurrency };
     if (context.regionKind === 'other_charge_summary') {
       const sourceAmount = Number(values.amount || 0);
       return {
-        code: values.code || '', name: split.name, feature: split.feature, unit: '项', qty: 1, factor: 1,
+        ...currency, code: values.code || '', name: split.name, feature: split.feature, unit: '项', qty: 1, factor: 1,
         unitPrice: sourceAmount, amount: sourceAmount, amountRule, sourceAmount: values.amount, priceMissing: !(sourceAmount > 0),
         lineType: 'other_charge', sourceTableKind: 'other_charge_summary',
-        chargeType: classifyOtherCharge(split.name), sourceAmountProvided: values.amount !== null,
+        chargeType: classifyOtherCharge(split.name), sourceAmountProvided: values.amount !== null, invalidPrice: context.provided.amount && values.amount === null,
         process: values.process || '', structureGroup: 'other', sourceSectionName: '其他项目费',
       };
     }
@@ -401,8 +418,9 @@ function normalizeTargetRow(values, targetType, amountRule, context = {}) {
     const sourceAmount = values.amount;
     const unitPrice = amountRule === 'deriveUnitPrice' && !sourcePrice && qty > 0 && sourceAmount > 0 ? sourceAmount / qty : sourcePrice;
     return {
-      code: values.code || '', name: split.name, feature: split.feature, unit: values.unit || '', qty, factor: 1, unitPrice,
+      ...currency, code: values.code || '', name: split.name, feature: split.feature, unit: values.unit || '', qty, factor: 1, unitPrice,
       amountRule, sourceAmount, sourceAmountProvided: sourceAmount !== null,
+      invalidPrice: ['unitPrice', 'amount', 'laborAmount', 'machineAmount', 'provisionalAmount'].some(key => context.provided[key] && values[key] === null),
       amount: amountRule === 'sourceAmount' && sourceAmount !== null ? sourceAmount : calculateAmount(qty, unitPrice, 1),
       laborAmount: Number(values.laborAmount || 0), machineAmount: Number(values.machineAmount || 0),
       provisionalAmount: Number(values.provisionalAmount || 0),
@@ -411,7 +429,10 @@ function normalizeTargetRow(values, targetType, amountRule, context = {}) {
   }
   if (targetType === 'boq_library') {
     const split = splitNameFeature(values.name, values.feature);
-    return { ...values, name: split.name, feature: split.feature, defaultQty: Number(values.defaultQty || 0) };
+    const { quotaRelationData, ...fields } = values;
+    const snapshots = readBoqLibrarySnapshot(quotaRelationData);
+    return { ...fields, name: split.name, feature: split.feature, defaultQty: Number(values.defaultQty || 0),
+      ...(snapshots === null ? { invalidSnapshot: true } : snapshots ? { quotaRelations: snapshots } : {}) };
   }
   if (targetType === 'quota') {
     const { priceTotal, useBreakdown, tags, ...data } = values;
@@ -426,10 +447,11 @@ function normalizeTargetRow(values, targetType, amountRule, context = {}) {
 
 function validateTargetRow(row, requiredFields, { targetType, regionKind }) {
   const issues = [];
-  if (row.invalidCurrency) issues.push({ code: 'invalid_currency', severity: 'error', message: '无法识别定额币种，请填写支持的货币代码' });
+  if (row.invalidSnapshot) issues.push({ code: 'invalid_quota_snapshot', severity: 'error', message: '清单计价快照缺失或损坏，请重新导出原清单后导入' });
+  if (row.invalidCurrency) issues.push({ code: 'invalid_currency', severity: 'error', message: '表头、金额和币种列的标注冲突，或币种不受支持，请核对原表' });
   if (row.invalidQty) issues.push({ code: 'invalid_quota_qty', severity: 'error', message: '套用工程量不是有效数字，请核对原表' });
   if (row.invalidUnitBase) issues.push({ code: 'unit_base', severity: 'error', message: '请核对计价基数和单位' });
-  if (row.invalidPrice || row.invalidBreakdown || (targetType === 'boq_quota_bundle' && row.unitPriceProvided && row.invalidUnitPrice)) issues.push({ code: 'invalid_price', severity: 'error', message: '单价或分项金额不是有效数字' });
+  if (row.invalidPrice || row.invalidBreakdown || (targetType === 'boq_quota_bundle' && row.unitPriceProvided && row.invalidUnitPrice)) issues.push({ code: 'invalid_price', severity: 'error', message: '金额须为单个数值，区间或待询价说明请回原表核对' });
   requiredFields.forEach(field => {
     if (row[field.key] === '' || row[field.key] === null || row[field.key] === undefined || ((field.kind === 'number' || field.kind === 'money') && !Number.isFinite(Number(row[field.key])))) {
       issues.push({ code: `missing_${field.key}`, severity: 'error', message: `缺少必填字段「${field.label}」` });

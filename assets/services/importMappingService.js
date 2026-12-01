@@ -1,6 +1,6 @@
 import { finiteAmount } from '../utils/costing.js?v=6.15';
 // Excel 导入字段映射：表头语义与样本值双重校验，默认只确认高置信字段。
-import { getImportSchema } from './importSchemaService.js?v=6.15&build=20261127r1';
+import { getImportSchema, normalizeImportNumber, stripImportCurrency } from './importSchemaService.js?v=6.15&build=20261127r1';
 
 export const IMPORT_FIELD_DEFS = [
   { key: 'name', label: '清单名称', required: true, aliases: ['项目名称', '清单名称', '工程名称', '名称', '项目名称项目特征'], kind: 'text' },
@@ -207,11 +207,12 @@ function scoreCandidate(def, source) {
 }
 
 function scoreImportColumn(def, column, rows) {
-  const leaf = normalizeImportHeader(column.leaf);
-  const path = normalizeImportHeader((column.path || []).join(' '));
+  const normalize = value => normalizeImportHeader(def.kind === 'money' ? stripImportCurrency(value) : value);
+  const leaf = normalize(column.leaf);
+  const path = normalize((column.path || []).join(' '));
   let semantic = 0;
   for (const alias of def.aliases || []) {
-    const normalized = normalizeImportHeader(alias);
+    const normalized = normalize(alias);
     if (!normalized) continue;
     if (leaf === normalized) semantic = Math.max(semantic, 94);
     else if (path === normalized) semantic = Math.max(semantic, 92);
@@ -225,7 +226,8 @@ function scoreImportColumn(def, column, rows) {
   const values = rows.slice(0, 50).map(row => row?.values?.[column.id]).filter(value => value !== '' && value != null);
   if (def.kind === 'number' || def.kind === 'money' || def.kind === 'percent') {
     const numericRate = values.length ? values.filter(value => isNumericValue(value, def.kind === 'percent')).length / values.length : 0;
-    if (values.length && numericRate < 0.5) return null;
+    // A clear price header is still a price column when its cells need correction.
+    if (values.length && numericRate < 0.5 && !(def.kind === 'money' && semantic >= 90)) return null;
     semantic += numericRate >= 0.8 ? 8 : 0;
   }
   if (def.kind === 'unit' && values.length) {
@@ -260,9 +262,7 @@ function profileColumn(header, rows) {
 }
 
 function isNumericValue(value, percent = false) {
-  let normalized = String(value).replace(/[,，¥￥\s]/g, '');
-  if (percent) normalized = normalized.replace(/[%％]$/, '');
-  return normalized !== '' && Number.isFinite(Number(normalized));
+  return normalizeImportNumber(value, { fallback: null, allowPercent: percent }) !== null;
 }
 
 function confidenceFor(score) {

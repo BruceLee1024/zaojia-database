@@ -4,6 +4,7 @@ import { calculateQuotaRelations, defaultQuotaLink } from '../services/boqQuotaR
 import { quotaPrice, quotaStatus, quotaUnitsPerLineUnit } from '../utils/quotaPricing.js?v=6.15';
 import { suggestLibraryItem } from '../services/aiAssistService.js?v=6.15';
 import { projectRepo, quotaRepo } from '../data/repository.js?v=6.15';
+import { getDataProfile } from '../data/storage.js?v=6.15';
 import { exportBoqLibraryExcel, exportImportTemplate } from '../data/excel.js?v=6.15&build=20261127r1';
 import { fmtMoney, esc, openModal, closeModal, toast, scopedDom } from '../utils/dom.js?v=6.15';
 import { ICONS } from '../utils/icons.js?v=6.15';
@@ -149,6 +150,7 @@ function quotaRelationsSection(item) {
     const value = Number(relation.quantityValue || 0);
     const contribution = relation.contributionUnitPrice;
     const status = relation.referenceStatus === 'missing' ? '<span class="badge badge-red">引用失效</span>'
+      : relation.referenceStatus === 'snapshot' ? '<span class="badge badge-gray">随表快照</span>'
       : relation.quantityStatus === 'needs_review' ? '<span class="badge badge-yellow">用量待核对</span>'
       : Number(quota.priceTotal) < 0 ? '<span class="badge badge-yellow">调整</span>' : '';
     return `<div class="rounded border border-slate-200 bg-slate-50 p-3"><div class="flex items-start gap-2"><span class="text-xs text-slate-400">${index + 1}</span><div class="min-w-0 flex-1"><div class="font-medium text-slate-800">${esc(quota.code || '未编码')} · ${esc(quota.name || '未命名定额')} ${status}</div><div class="mt-1 text-xs text-slate-500">${esc(quota.unit || '-')} · ${relation.quantityBasis === 'total' ? '总套用量' : '单位含量'} ${value.toLocaleString('zh-CN')} · 快照价 ${quotaStatus(quota) === 'missing' ? '待补价' : fmtMoney(quota.priceTotal, quota.currency)}</div><div class="mt-1 text-xs font-medium ${contribution < 0 ? 'text-amber-700' : 'text-teal-700'}">贡献单价 ${relation.quantityStatus === 'needs_review' || quotaStatus(quota) === 'missing' ? '待核对' : contribution.toLocaleString('zh-CN', { maximumFractionDigits: 4 }) + ' ' + esc(quota.currency || 'CNY')}</div></div></div></div>`;
@@ -160,14 +162,16 @@ function detailMetric(label, value) { return `<div class="px-3 py-3"><div class=
 function detailSection(title, value, className) { return `<section><div class="mb-2 text-sm font-semibold text-slate-800">${title}</div><div class="text-sm leading-6 text-slate-600 ${className === 'raw' ? '' : className}">${className === 'raw' ? value : esc(value)}</div></section>`; }
 
 async function edit() {
+  const profile = getDataProfile();
   const item = await boqLibraryService.get(state.selectedId);
   if (!item) return;
   const quotas = await quotaRepo.all();
+  if (profile !== getDataProfile()) return;
   const catalog = new Map(quotas.map(q => [q.id, q]));
   const entries = item.quotaRelations.map(link => ({ quota: catalog.get(link.quotaItemId) || link.quotaSnapshot, link: { ...link }, selected: true }));
   const linked = new Set(item.quotaItemIds);
   for (const quota of quotas) if (!linked.has(quota.id)) entries.push({ quota, link: null, selected: false });
-  openModal('编辑清单', libraryEditForm(item), `<button onclick="window.__modalClose()" class="px-3 py-1.5 border">取消</button><button id="libraryAIAssist" class="px-3 py-1.5 border border-teal-700 text-teal-700">AI 辅助完善</button><button id="saveLibraryEdit" class="px-3 py-1.5 bg-teal-700 text-white">保存</button>`);
+  openModal('编辑清单', `<div id="libraryEditConflict" role="alert" tabindex="-1" hidden></div>${libraryEditForm(item)}`, `<button onclick="window.__modalClose()" class="px-3 py-1.5 border">取消</button><button id="libraryAIAssist" class="px-3 py-1.5 border border-teal-700 text-teal-700">AI 辅助完善</button><button id="saveLibraryEdit" class="px-3 py-1.5 bg-teal-700 text-white">保存</button>`);
   const quotaList = document.getElementById('libraryQuotaList');
   const quotaSearch = document.getElementById('libraryQuotaSearch');
   const unitInput = document.getElementById('libraryEditUnit');
@@ -260,11 +264,20 @@ async function edit() {
     });
     payload.quotaRelations = entries.filter(entry => entry.selected).map(linkFor);
     try {
-      await boqLibraryService.save(payload);
+      await boqLibraryService.save(payload, { editBase: item, profile });
       closeModal();
       await render(document.getElementById('workspace'), { preserveSelection: true });
       toast('清单已更新', 'success');
-    } catch (err) { toast(err.message, 'error'); } finally { this.disabled = false; }
+    } catch (err) {
+      if (err.code !== 'BOQ_LIBRARY_EDIT_CONFLICT') return toast(err.message, 'error');
+      const conflict = document.getElementById('libraryEditConflict');
+      if (!conflict) return;
+      conflict.hidden = false;
+      conflict.className = 'mb-3 rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950';
+      conflict.innerHTML = `<div>${esc(err.message)}</div><button type="button" class="mt-2 underline">载入最新清单</button>`;
+      conflict.querySelector('button').onclick = edit;
+      conflict.focus();
+    } finally { this.disabled = false; }
   };
 }
 
@@ -334,4 +347,4 @@ async function apply() {
     } catch (error) { toast(error.message, 'error'); } finally { this.disabled = false; }
   };
 }
-function importExcel() { window.__app.go('ai-import', { targetType: 'boq_quota_bundle' }); }
+function importExcel() { window.__app.go('importer', { mode: 'hub', targetType: 'boq_library' }); }

@@ -1,12 +1,13 @@
 // 报价版本服务：当前清单的不可变快照、恢复与对比
-import { dataCandidateRepo, boqRepo, projectBoqQuotaRelationRepo, projectRepo, versionRepo } from '../data/repository.js?v=6.15';
+import { boqRepo, projectBoqQuotaRelationRepo, projectRepo, versionRepo } from '../data/repository.js?v=6.15';
 import { lineMissingPrice } from '../utils/quotaPricing.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
 import { normalizeCurrency } from '../utils/currency.js?v=6.15';
 import { storedLineAmount } from '../utils/costing.js?v=6.15';
 import { dataEngineService } from './dataEngineService.js?v=6.15';
 import { groupForLine } from './boqService.js?v=6.15';
-import { assertProjectEditable, assertProjectEditableById } from './projectLockService.js?v=6.15';
+import { assertProjectEditable } from './projectLockService.js?v=6.15';
+import { transactRecords } from '../data/importRepository.js?v=6.15';
 
 const LINE_FIELDS = [
   'quotaItemId', 'code', 'name', 'feature', 'unit', 'qty', 'factor', 'unitPrice', 'amount', 'priceMissing', 'structureGroup',
@@ -18,6 +19,7 @@ const LINE_FIELDS = [
   'linkedResourceItemId', 'linkedResourceSnapshot', 'linkedEquipmentLineId', 'linkedResourceReferenceStatus', 'linkedResourceReferenceNote',
   'installationResourceItemId', 'manualInstallationResourceId',
   'quotaPriceStatus', 'pricingMode', 'compositionUnitPrice', 'boqLibraryItemId', 'quotaRelations',
+  'sourceCurrency',
 ];
 
 export const versionService = {
@@ -66,55 +68,62 @@ export const versionService = {
   },
 
   async restore(versionId) {
-    const version = await versionRepo.findById(versionId);
-    if (!version) throw new Error('版本不存在');
-    await assertProjectEditableById(version.projectId);
-    const [allLines, allQuotaRelations] = await Promise.all([boqRepo.all(), projectBoqQuotaRelationRepo.all()]);
-    const currentLines = allLines.filter(line => line.projectId === version.projectId);
-    let backup = null;
-    if (currentLines.length) {
-      backup = {
-        id: uid(),
-        projectId: version.projectId,
-        name: `恢复前备份 ${defaultVersionName().replace('报价版本 ', '')}`,
-        note: `恢复「${version.name}」前自动生成，避免误覆盖工作稿。`,
-        createdAt: new Date().toISOString(),
-        totalCost: currentLines.reduce((sum, line) => sum + storedLineAmount(line), 0),
-        currency: normalizeCurrency(version.currency),
-        lineCount: currentLines.length,
-        missingPriceCount: currentLines.filter(line => lineMissingPrice(line)).length,
-        backupOfRestoreId: version.id,
-        lines: currentLines.map(line => snapshotLine(line, allQuotaRelations.filter(relation => relation.projectBoqLineId === line.id))),
-      };
-      await versionRepo.upsert(backup);
-      await dataEngineService.ingestVersion(backup.id);
-    }
-    const restoredQuotaRelations = [];
-    const restored = (version.lines || []).map(source => {
-      const id = uid();
-      (source.quotaRelations || []).forEach((relation, index) => restoredQuotaRelations.push({
-        ...cloneValue(relation), id: uid(), projectId: version.projectId, projectBoqLineId: id,
-        sortOrder: Number.isFinite(Number(relation.sortOrder)) ? Number(relation.sortOrder) : index,
-      }));
-      const line = { ...snapshotLine(source), id, restoredFromVersionId: version.id, projectId: version.projectId, priceMissing: lineMissingPrice(source) };
-      delete line.quotaRelations;
-      return line;
+    return transactRecords(async repos => {
+      const version = await repos.versionRepo.findById(versionId);
+      if (!version) throw new Error('版本不存在');
+      const project = assertProjectEditable(await repos.projectRepo.findById(version.projectId));
+      if (version.currency && normalizeCurrency(version.currency) !== normalizeCurrency(project.currency)) {
+        throw new Error('报价版本币种与当前项目本位币不一致，请核对后恢复');
+      }
+      const [allLines, allQuotaRelations] = await Promise.all([repos.boqRepo.all(), repos.projectBoqQuotaRelationRepo.all()]);
+      const currentLines = allLines.filter(line => line.projectId === version.projectId);
+      const removedIds = new Set(currentLines.map(line => line.id));
+      let backup = null;
+      if (currentLines.length) {
+        backup = {
+          id: uid(),
+          projectId: version.projectId,
+          name: `恢复前备份 ${defaultVersionName().replace('报价版本 ', '')}`,
+          note: `恢复「${version.name}」前自动生成，避免误覆盖工作稿。`,
+          createdAt: new Date().toISOString(),
+          totalCost: currentLines.reduce((sum, line) => sum + storedLineAmount(line), 0),
+          currency: normalizeCurrency(project.currency),
+          lineCount: currentLines.length,
+          missingPriceCount: currentLines.filter(line => lineMissingPrice(line)).length,
+          backupOfRestoreId: version.id,
+          lines: currentLines.map(line => snapshotLine(line, allQuotaRelations.filter(relation => relation.projectBoqLineId === line.id))),
+        };
+        await repos.versionRepo.upsert(backup);
+        await dataEngineService.ingestVersion(backup.id, repos);
+      }
+      const restoredQuotaRelations = [];
+      const restoreRows = (version.lines || []).map(source => ({ source, id: uid() }));
+      const restoredIds = new Map(restoreRows.map(({ source, id }) => [source.id, id]));
+      const restored = restoreRows.map(({ source, id }) => {
+        (source.quotaRelations || []).forEach((relation, index) => restoredQuotaRelations.push({
+          ...cloneValue(relation), id: uid(), projectId: version.projectId, projectBoqLineId: id,
+          sortOrder: Number.isFinite(Number(relation.sortOrder)) ? Number(relation.sortOrder) : index,
+        }));
+        const line = { ...snapshotLine(source), id, restoredFromVersionId: version.id, projectId: version.projectId, priceMissing: lineMissingPrice(source) };
+        delete line.quotaRelations;
+        if (restoredIds.has(line.linkedEquipmentLineId)) line.linkedEquipmentLineId = restoredIds.get(line.linkedEquipmentLineId);
+        return line;
+      });
+      await repos.boqRepo.replaceAll([
+        ...allLines.filter(line => line.projectId !== version.projectId),
+        ...restored,
+      ]);
+      await repos.projectBoqQuotaRelationRepo.replaceAll([
+        ...allQuotaRelations.filter(relation => relation.projectId !== version.projectId && !removedIds.has(relation.projectBoqLineId)),
+        ...restoredQuotaRelations,
+      ]);
+      const candidates = await repos.dataCandidateRepo.all();
+      const remainingCandidates = candidates.filter(record => !removedIds.has(record.lineId));
+      if (remainingCandidates.length !== candidates.length) await repos.dataCandidateRepo.replaceAll(remainingCandidates);
+      const total = restored.reduce((sum, line) => sum + storedLineAmount(line), 0);
+      await repos.projectRepo.update(version.projectId, { totalCost: total });
+      return { version, backup, restoredCount: restored.length, totalCost: total };
     });
-    await boqRepo.replaceAll([
-      ...allLines.filter(line => line.projectId !== version.projectId),
-      ...restored,
-    ]);
-    await projectBoqQuotaRelationRepo.replaceAll([
-      ...allQuotaRelations.filter(relation => relation.projectId !== version.projectId),
-      ...restoredQuotaRelations,
-    ]);
-    const removedIds = new Set(currentLines.map(line => line.id));
-    const candidates = await dataCandidateRepo.all();
-    const remainingCandidates = candidates.filter(record => !removedIds.has(record.lineId));
-    if (remainingCandidates.length !== candidates.length) await dataCandidateRepo.replaceAll(remainingCandidates);
-    const total = restored.reduce((sum, line) => sum + storedLineAmount(line), 0);
-    await projectRepo.update(version.projectId, { totalCost: total });
-    return { version, backup, restoredCount: restored.length, totalCost: total };
   },
 
   async compare(leftId, rightId) {

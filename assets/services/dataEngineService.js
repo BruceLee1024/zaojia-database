@@ -43,21 +43,22 @@ export const dataEngineService = {
     return { job, candidates, report };
   },
 
-  async ingestVersion(versionId) {
-    const version = await versionRepo.findById(versionId);
+  async ingestVersion(versionId, repos = { versionRepo, projectRepo, dataJobRepo, dataFactRepo, dataQualityReportRepo }) {
+    const version = await repos.versionRepo.findById(versionId);
     if (!version) throw new Error('报价版本不存在');
-    const job = await createJob('ingest_version', { projectId: version.projectId, sourceType: 'version', sourceId: version.id, stages: stageLog(['采集']) });
+    const job = await createJob('ingest_version', { projectId: version.projectId, sourceType: 'version', sourceId: version.id, stages: stageLog(['采集']) }, repos.dataJobRepo);
     const facts = [
       makeProjectFact(version, { sourceType: 'version', sourceId: version.id, versionId, projectId: version.projectId, jobId: job.id }),
       ...(version.lines || []).map(line => makeLineFact(line, { sourceType: 'version', sourceId: version.id, versionId, projectId: version.projectId, jobId: job.id })),
       ...categoryFacts(version.lines || [], { sourceType: 'version', sourceId: version.id, versionId, projectId: version.projectId, jobId: job.id }),
     ];
-    await touchJobStage(job.id, '标准化');
-    await replaceFacts(facts, 'version', version.id);
-    await touchJobStage(job.id, '沉淀入库');
-    const report = await this.analyzeQuality({ projectId: version.projectId, sourceType: 'version', sourceId: version.id, versionId, jobId: job.id, lines: version.lines || [] });
-    await touchJobStage(job.id, '质量检查');
-    await finishJob(job.id, { status: 'success', factCount: facts.length, reportId: report.id, qualityScore: report.qualityScore });
+    await touchJobStage(job.id, '标准化', repos.dataJobRepo);
+    await replaceFacts(facts, 'version', version.id, repos.dataFactRepo);
+    await touchJobStage(job.id, '沉淀入库', repos.dataJobRepo);
+    const project = await repos.projectRepo.findById(version.projectId);
+    const report = await this.analyzeQuality({ project, projectId: version.projectId, sourceType: 'version', sourceId: version.id, versionId, jobId: job.id, lines: version.lines || [] }, repos.dataQualityReportRepo);
+    await touchJobStage(job.id, '质量检查', repos.dataJobRepo);
+    await finishJob(job.id, { status: 'success', factCount: facts.length, reportId: report.id, qualityScore: report.qualityScore }, repos.dataJobRepo);
     return { job, facts, report };
   },
 
@@ -356,29 +357,29 @@ function qualityForProject(totalCost, lines) {
   return { level: issues.length ? '低可信' : '可用', score: scoreQuality(lines.length, { missingPrice: lines.filter(lineMissingPrice).length, zeroTotal: !(Number(totalCost) > 0) }), issues };
 }
 
-async function replaceFacts(facts, sourceType, sourceId) {
-  const all = await dataFactRepo.all();
-  await dataFactRepo.replaceAll([
+async function replaceFacts(facts, sourceType, sourceId, repo = dataFactRepo) {
+  const all = await repo.all();
+  await repo.replaceAll([
     ...all.filter(f => !(f.sourceType === sourceType && f.sourceId === sourceId)),
     ...facts,
   ]);
 }
 
-async function createJob(type, meta) {
+async function createJob(type, meta, repo = dataJobRepo) {
   const job = { id: uid(), type, status: 'running', stages: stageLog(), ...meta, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-  await dataJobRepo.upsert(job);
+  await repo.upsert(job);
   return job;
 }
 
-async function finishJob(id, patch) {
-  const all = await dataJobRepo.all();
-  await dataJobRepo.replaceAll(all.map(job => job.id === id ? { ...job, ...patch, updatedAt: new Date().toISOString() } : job));
+async function finishJob(id, patch, repo = dataJobRepo) {
+  const all = await repo.all();
+  await repo.replaceAll(all.map(job => job.id === id ? { ...job, ...patch, updatedAt: new Date().toISOString() } : job));
 }
 
-async function touchJobStage(id, stage) {
-  const all = await dataJobRepo.all();
+async function touchJobStage(id, stage, repo = dataJobRepo) {
+  const all = await repo.all();
   const now = new Date().toISOString();
-  await dataJobRepo.replaceAll(all.map(job => {
+  await repo.replaceAll(all.map(job => {
     if (job.id !== id) return job;
     const stages = stageLog();
     (job.stages || []).forEach(s => {

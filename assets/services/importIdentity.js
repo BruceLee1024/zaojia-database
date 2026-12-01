@@ -43,13 +43,17 @@ export function indexIdentities(items, identity) {
 }
 
 export function resolveImportMatch(matches = [], choice) {
-  if (matches.length < 2) return { existing: matches[0] };
+  if (!choice && matches.length < 2) return { existing: matches[0] };
   const existing = matches.find(item => item.id === choice);
-  const alternatives = matches.map(({ id, code, name, feature, unit, priceTotal, defaultQty, applicableRegion, edition, currency }) =>
-    ({ id, code, name, feature, unit, price: priceTotal ?? defaultQty, applicableRegion, edition, currency }));
+  const alternatives = matches.map(importMatchOption);
+  if (choice === 'skip') return { status: 'skipped', alternatives, matchChoice: choice, message: '已选择跳过此行' };
   if (existing) return { existing, alternatives };
-  if (choice === 'skip') return { status: 'skipped', alternatives, message: '已选择跳过同身份记录' };
+  if (choice) return { status: 'conflict', alternatives, matchChoice: choice, message: '上次选中的记录已删除或不再匹配，请重新选择目标或跳过' };
   return { status: 'conflict', alternatives, message: '库中有多条同身份记录，请选择目标或跳过' };
+}
+
+export function importMatchOption({ id, code, name, feature, unit, priceTotal, defaultQty, applicableRegion, edition, currency }) {
+  return { id, code, name, feature, unit, price: priceTotal ?? defaultQty, applicableRegion, edition, currency };
 }
 
 const ignored = new Set(['id', 'updatedAt', 'createdAt', 'sheetName', 'regionId', 'sourceRowNumber', 'sourceRowNumbers', 'lastImport', 'priceHistory']);

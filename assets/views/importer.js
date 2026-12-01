@@ -76,6 +76,7 @@ export async function render(workspace = document.getElementById('workspace')) {
   state.storageStatus = storageStatus;
   if (params.mode === 'boq') state.mode = 'boq';
   if (params.mode === 'hub') state.mode = 'hub';
+  if (params.targetType && Object.hasOwn(HUB_TARGETS, params.targetType)) state.hubSelectedType = params.targetType;
   if (params.importResult) {
     state.hubImportResult = normalizeHubImportResult(params.importResult);
   }

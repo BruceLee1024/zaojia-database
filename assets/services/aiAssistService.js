@@ -7,25 +7,32 @@ import { versionService } from './versionService.js?v=6.15';
 import { searchAll } from './globalSearchService.js?v=6.15';
 import { lineMissingPrice, quotaPrice, quotaStatus, quotaUnitsPerLineUnit } from '../utils/quotaPricing.js?v=6.15';
 import { calculateAmount } from '../utils/costing.js?v=6.15';
+import { formatCurrency, normalizeCurrency } from '../utils/currency.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { buildImportMapping } from './importMappingService.js?v=6.15';
 import { effectiveSpecialty, specialtyRank, specialtyMatchLabel } from '../utils/specialty.js?v=6.15';
 
 export async function suggestBoqLine(line = {}, context = {}) {
   const quotas = context.quotas || await quotaRepo.all();
-  const candidates = rankQuotas(quotas, { ...line, specialty: effectiveSpecialty(line, context.project) }).slice(0, 5);
+  const project = context.project || (line.projectId ? await projectRepo.findById(line.projectId) : null);
+  const currency = normalizeCurrency(project?.currency);
+  const candidates = rankQuotas(quotas.filter(item => normalizeCurrency(item.currency) === currency),
+    { ...line, specialty: effectiveSpecialty(line, project) }).slice(0, 5);
   const best = candidates[0] || null;
   const unit = line.unit || best?.unit || inferUnit(line.name, line.feature);
-  const feature = line.feature || inferFeature(line.name, context.project);
+  const feature = line.feature || inferFeature(line.name, project);
   const referencePrice = quotaReferencePrice(best, unit);
-  const unitPrice = lineMissingPrice(line) ? referencePrice ?? (categoryAverage(await boqRepo.all(), line) || rulePrice(line)) : Number(line.unitPrice);
+  const comparable = line.projectId ? await boqRepo.byProject(line.projectId) : [];
+  const estimate = categoryAverage(comparable, { ...line, unit }) || (currency === 'CNY' ? rulePrice({ ...line, unit }) : null);
+  const unitPrice = lineMissingPrice(line) ? referencePrice ?? estimate : Number(line.unitPrice);
   const confidence = best?.score >= 6 ? 'high' : best?.score >= 3 ? 'medium' : 'low';
   const suggestions = [
     suggestion('feature', line.feature || '', feature, confidence, best ? `参考相似定额「${best.name}」补充项目特征` : '根据清单名称生成常用项目特征'),
     suggestion('unit', line.unit || '', unit, confidence, best ? `参考相似定额单位「${best.unit || unit}」` : '根据清单名称关键词判断单位'),
-    suggestion('unitPrice', line.unitPrice || 0, round2(unitPrice), confidence, referencePrice !== null ? `参考企业定额「${best.name}」，已按清单单位换算` : '基于同类清单均价或本地规则估算'),
+    suggestion('unitPrice', line.unitPrice || 0, unitPrice === null ? null : round2(unitPrice), confidence, referencePrice !== null ? `参考企业定额「${best.name}」，已按清单单位换算` : '基于同类清单均价或本地规则估算'),
     suggestion('quotaId', line.quotaItemId || '', best?.id || '', confidence, best ? `匹配到相似定额，得分 ${best.score.toFixed(1)}` : '未找到高匹配定额'),
-    suggestion('priceNote', '', referencePrice !== null ? `价格参考：${best.name}，${best.unit || '-'}，${round2(quotaPrice(best))} 元` : '价格参考：本地规则估算，建议人工复核', confidence, '用于保存前复核价格来源'),
+    suggestion('priceNote', '', referencePrice !== null ? `价格参考：${best.name}，${best.unit || '-'}，${formatCurrency(quotaPrice(best), currency)}`
+      : unitPrice === null ? '' : '价格参考：同类清单或本地估算，建议人工复核', confidence, '用于保存前复核价格来源'),
   ].filter(item => item.suggestedValue !== '' && item.suggestedValue != null);
   return wrap({
     source: 'local',
@@ -40,8 +47,9 @@ export async function suggestBoqLine(line = {}, context = {}) {
 export async function suggestBoqDraft(project = {}, brief = '', options = {}) {
   const description = String(brief || '').trim();
   if (!description) throw new Error('请先填写项目建设内容或清单范围');
-  const quotas = await quotaRepo.all();
-  if (!quotas.length) return wrap({ source: 'local', confidence: 'low', summary: '当前定额库为空，暂无法生成可核验的清单草稿。', suggestions: [], warnings: ['请先导入或建立常用定额库。'] });
+  const currency = normalizeCurrency(project.currency);
+  const quotas = (await quotaRepo.all()).filter(item => normalizeCurrency(item.currency) === currency);
+  if (!quotas.length) return wrap({ source: 'local', confidence: 'low', summary: `没有项目本位币 ${currency} 的定额可以用于生成草稿。`, suggestions: [], warnings: [] });
   const contextText = [project.name, project.type, project.structure, project.process, description].filter(Boolean).join(' ');
   const candidates = rankQuotas(quotas, { name: contextText, feature: description, specialty: project.specialty })
     .slice(0, 40)
@@ -52,9 +60,10 @@ export async function suggestBoqDraft(project = {}, brief = '', options = {}) {
       feature: item.feature || '',
       unit: item.unit || '',
       unitPrice: quotaPrice(item),
+      quotaPriceStatus: quotaStatus(item),
       score: Number(item.score || 0),
       confidence: item.score >= 5 ? 'high' : item.score >= 3 ? 'medium' : 'low',
-      reason: `${specialtyMatchLabel(item, project.specialty)}；关键词匹配得分 ${item.score.toFixed(1)}`,
+      reason: [item.applicableRegion, item.edition, specialtyMatchLabel(item, project.specialty), `关键词匹配得分 ${item.score.toFixed(1)}`].filter(Boolean).join(' · '),
       apply: item.score >= 3,
     }));
   const local = wrap({
@@ -99,11 +108,18 @@ export async function suggestLibraryItem(item = {}, quotas) {
 export async function suggestMissingPrices(lines = [], context = {}) {
   const quotas = context.quotas || await quotaRepo.all();
   const allBoq = await boqRepo.all();
+  const projects = new Map((await projectRepo.all()).map(project => [project.id, project]));
   const suggestions = [];
+  let withoutPrice = 0;
   for (const line of lines.filter(lineMissingPrice)) {
-    const best = rankQuotas(quotas, line).find(candidate => quotaReferencePrice(candidate, line.unit) !== null);
-    const avg = categoryAverage(allBoq, line);
-    const price = quotaReferencePrice(best, line.unit) ?? (avg || rulePrice(line));
+    const project = context.project || projects.get(line.projectId);
+    const currency = normalizeCurrency(project?.currency);
+    const best = rankQuotas(quotas.filter(item => normalizeCurrency(item.currency) === currency), line)
+      .find(candidate => quotaReferencePrice(candidate, line.unit) !== null);
+    const avg = categoryAverage(allBoq.filter(item => item.projectId && projects.has(item.projectId)
+      && normalizeCurrency(projects.get(item.projectId)?.currency) === currency), line);
+    const price = quotaReferencePrice(best, line.unit) ?? (avg || (currency === 'CNY' ? rulePrice(line) : null));
+    if (price === null) { withoutPrice++; continue; }
     const confidence = best?.score >= 6 ? 'high' : best?.score >= 3 || avg ? 'medium' : 'low';
     suggestions.push({
       lineId: line.id,
@@ -111,6 +127,7 @@ export async function suggestMissingPrices(lines = [], context = {}) {
       unit: line.unit || best?.unit || inferUnit(line.name, line.feature),
       currentPrice: Number(line.unitPrice || 0),
       suggestedPrice: round2(price),
+      currency,
       sourceType: best ? 'quota' : avg ? 'category_avg' : 'rule',
       sourceLabel: best ? best.name : avg ? `${categoryGuess(line.name)} 同类均价` : '本地估算规则',
       confidence,
@@ -121,9 +138,12 @@ export async function suggestMissingPrices(lines = [], context = {}) {
   return wrap({
     source: 'local',
     confidence: suggestions.some(s => s.confidence === 'high') ? 'high' : suggestions.length ? 'medium' : 'low',
-    summary: suggestions.length ? `已为 ${suggestions.length} 条缺单价清单生成补价建议。` : '当前没有缺单价清单。',
+    summary: suggestions.length ? `已为 ${suggestions.length} 条缺单价清单生成补价建议。` : withoutPrice ? '缺单价清单没有与项目币种相符的计价依据。' : '当前没有缺单价清单。',
     suggestions,
-    warnings: suggestions.some(s => s.confidence !== 'high') ? ['中低置信度建议默认不勾选，请人工确认后再应用。'] : [],
+    warnings: [
+      ...(withoutPrice ? [`${withoutPrice} 条缺单价清单没有同币种价格，待补价。`] : []),
+      ...(suggestions.some(s => s.confidence !== 'high') ? ['中低置信度建议默认不勾选，请人工确认后再应用。'] : []),
+    ],
   });
 }
 

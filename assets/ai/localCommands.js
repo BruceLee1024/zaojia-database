@@ -12,7 +12,7 @@ export async function tryLocalCommand(text) {
   const t = text.trim();
 
   // 1) 加清单：给 X 加 Y N 单位
-  let m = t.match(/(?:给|为|在|往)\s*([^\s,，。、]+?)\s*(?:项目)?(?:里|中)?(?:添加?|加|录入|增加|插入|新建)\s*(?:一?条?)?(.+?)\s*[，,\s]*(\d+(?:\.\d+)?)\s*([a-zA-Z²³㎡m³m2立方米吨t个根座块台套]*)[\s,。]*$/);
+  let m = t.match(/(?:给|为|在|往)\s*([^\s,，。、]+?)\s*(?:项目)?(?:里|中)?(?:添加?|加|录入|增加|插入|新建)\s*(?:一?条?)?(.+?)\s*[，,\s]*(\d+(?:\.\d+)?)\s*([a-zA-Z]+[²³23]?|[㎡㎥立方米平厘毫千公克斤吨个根座块台套项]+)?[\s,。]*$/);
   if (m) {
     const [, projName, quotaHint, qty, unit] = m;
     return await cmdAddBOQ(projName, quotaHint, parseFloat(qty), unit);
@@ -89,9 +89,9 @@ async function cmdAddBOQ(projName, quotaHint, qty, unit) {
     actions: [{ label: '确认新增清单', type: 'create', requiresConfirmation: true, onClick: async () => {
       if (!confirm(`确认向「${proj.name}」新增「${quotaHint}」吗？`)) return;
       try {
-        const line = await boqService.addByText(proj.id, quotaHint, qty);
+        const line = await boqService.addByText(proj.id, quotaHint, qty, { unit });
         const newTotal = (await projectRepo.findById(proj.id)).totalCost;
-        alert(`已新增「${line.name}」，项目最新总造价：${fmtMoney(newTotal)}`);
+        alert(`已新增「${line.name}」，项目最新总造价：${fmtMoney(newTotal, proj.currency)}`);
       } catch (e) { alert(e.message); }
     } }, { label: '先查看项目', onClick: () => { window.__app.go('boq', { projectId: proj.id }); window.__app.closeAI(); } }],
   };

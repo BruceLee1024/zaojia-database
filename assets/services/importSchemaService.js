@@ -1,12 +1,14 @@
 import { QUOTA_COST_FIELDS } from '../utils/quotaBreakdown.js?v=6.15';
+import { CURRENCY_OPTIONS } from '../utils/currency.js?v=6.15';
 // 导入目标的统一字段定义与值转换。
 
 const COMMON_NAME = ['项目名称', '清单名称', '工程名称', '名称', '项目内容', '工作内容描述'];
 const COMMON_UNIT = ['计量单位', '单位', '计量'];
+const currencyField = () => field('currency', '币种', ['币种','货币','货币代码'], 'text');
 const quotaEditionFields = () => [
   field('applicableRegion', '适用地区', ['适用地区','地区'], 'text'),
   field('edition', '定额版本', ['定额版本','定额版次','版次','版本'], 'text'),
-  field('currency', '币种', ['币种','货币','货币代码'], 'text'),
+  currencyField(),
 ];
 
 const SCHEMAS = {
@@ -34,6 +36,7 @@ const SCHEMAS = {
     field('qty', '工程量', ['工程数量', '工程量', '数量', '计量数量'], 'number', true),
     field('unitPrice', '综合单价', ['综合单价', '清单单价', '单价'], 'money', false, { positiveContext: ['综合', '清单', '报价'], negativeContext: ['人工费', '材料费', '机械费', '运杂费'] }),
     field('amount', '合价', ['综合合价', '合价', '金额', '总价'], 'money', false, { negativeContext: ['人工费', '材料费', '机械费'] }),
+    currencyField(),
     field('laborAmount', '其中人工费', ['定额人工费', '其中人工费', '人工费'], 'money', false, { positiveContext: ['其中', '定额'], negativeContext: ['单价'] }),
     field('machineAmount', '其中机械费', ['定额机械费', '其中机械费', '机械费'], 'money', false, { positiveContext: ['其中', '定额'], negativeContext: ['单价'] }),
     field('provisionalAmount', '暂估价', ['暂估价', '专业工程暂估价'], 'money'),
@@ -50,6 +53,7 @@ const SCHEMAS = {
     field('scope', '适用范围', ['适用范围'], 'text'),
     field('structureGroup', '结构分组', ['结构分组', '费用分类'], 'text', false, { inheritContext: true }),
     field('quotaRefs', '关联定额', ['关联定额编码', '关联定额', '定额编码'], 'text'),
+    field('quotaRelationData', '定额套用快照', ['定额套用快照'], 'text'),
     field('source', '来源', ['来源'], 'text'), field('version', '版本', ['版本'], 'text'), field('note', '备注', ['备注', '说明'], 'text'),
   ]),
   quota: schema('quota', '常用定额', [
@@ -91,17 +95,39 @@ export function normalizeImportValue(value, kind = 'text') {
   return String(value ?? '').replace(/\r\n?/g, '\n').trim();
 }
 
-export function normalizeImportNumber(value, { percent = false, fallback = 0 } = {}) {
+const currencyMarkers = /(?<![a-z])(?:CNY|RMB|USD|AED|IQD|EGP|EUR|GBP|JPY|HKD|AUD|CAD|SGD|INR)(?![a-z])|阿联酋迪拉姆|伊拉克第纳尔|埃及镑|人民币|美元|欧元|英镑|日元|港元|元|[¥$€£]/gi;
+const currencyByMarker = new Map([
+  ...CURRENCY_OPTIONS.map(({ label, code }) => [label, code]),
+  ['RMB', 'CNY'], ['元', 'CNY'], ['¥', 'CNY'], ['$', 'USD'], ['€', 'EUR'], ['£', 'GBP'],
+  ['欧元', 'EUR'], ['英镑', 'GBP'], ['日元', 'JPY'], ['港元', 'HKD'],
+]);
+
+export function importCurrencyMarkers(value) {
+  const markers = String(value ?? '').normalize('NFKC').match(currencyMarkers) || [];
+  return markers.map(marker => currencyByMarker.get(marker.toUpperCase()) || marker.toUpperCase());
+}
+
+export function stripImportCurrency(value) {
+  return String(value ?? '').normalize('NFKC').replace(currencyMarkers, ' ');
+}
+
+export function hasImportNumber(value) {
+  const text = String(value ?? '').normalize('NFKC').trim();
+  return Boolean(text) && !/^(?:-|--|—|–|无|n\/?a)$/i.test(text);
+}
+
+export function normalizeImportNumber(value, { percent = false, fallback = 0, allowPercent = true } = {}) {
   if (value === undefined || value === null || value === '') return fallback;
   if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
-  let text = String(value).trim();
-  if (!text || /^(?:-|--|—|无|n\/?a)$/i.test(text)) return fallback;
-  const negative = /^[（(].*[）)]$/.test(text);
-  const hasPercent = /[%％]$/.test(text);
-  text = text.replace(/[（）()]/g, '').replace(/[,，¥￥$\s]/g, '').replace(/[％%]$/, '');
-  const match = text.match(/[-+]?\d+(?:\.\d+)?/);
-  if (!match) return fallback;
-  let number = Number(match[0]);
+  if (!hasImportNumber(value)) return fallback;
+  let text = stripImportCurrency(value).trim().replace(/^−/, '-');
+  const negative = /^\(.*\)$/.test(text);
+  if (negative) text = text.slice(1, -1).trim();
+  const hasPercent = text.endsWith('%');
+  if (hasPercent && !allowPercent) return fallback;
+  if (hasPercent) text = text.slice(0, -1).trim();
+  if (!/^[+-]?(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text)) return fallback;
+  let number = Number(text.replaceAll(',', ''));
   if (!Number.isFinite(number)) return fallback;
   if (negative) number = -Math.abs(number);
   if (percent || hasPercent) number /= 100;

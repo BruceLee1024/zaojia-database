@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { STORES, quotaRepo, quotaResourceUsageRepo, resourcePriceRepo, resourceRepo } from '../assets/data/repository.js?v=6.15';
+import { STORES, dbGetAll, dbSetAll, quotaRepo, quotaResourceUsageRepo, resourcePriceRepo, resourceRepo } from '../assets/data/repository.js?v=6.15';
 import { quotaResourceService } from '../assets/services/quotaResourceService.js?v=6.15';
 import { boqService } from '../assets/services/boqService.js?v=6.15';
 import { versionService } from '../assets/services/versionService.js?v=6.15';
@@ -109,6 +109,7 @@ async function testResourceAuditAndVersionSnapshots() {
   };
   const installLine = {
     id: 'line-install', projectId: 'project-1', quotaItemId: 'quota-install', linkedResourceItemId: 'equipment-1',
+    linkedEquipmentLineId: 'line-equipment',
     installationResourceItemId: 'equipment-1', manualInstallationResourceId: 'equipment-1',
     linkedResourceSnapshot: { id: 'equipment-1', name: '鼓风机' }, name: '鼓风机安装', unit: '台', qty: 1, factor: 1, unitPrice: 1000, amount: 1000,
   };
@@ -141,6 +142,7 @@ async function testResourceAuditAndVersionSnapshots() {
   assert.deepEqual(restored.resourcePriceSnapshot, expired);
   assert.equal(restore.restoredCount, 3);
   const restoredInstall = (await setStoreGet(STORES.project_boq)).find(line => line.quotaItemId === 'quota-install');
+  assert.equal(restoredInstall.linkedEquipmentLineId, restored.id);
   assert.equal(restoredInstall.installationResourceItemId, 'equipment-1');
   assert.equal(restoredInstall.manualInstallationResourceId, 'equipment-1');
 }
@@ -338,11 +340,11 @@ async function reset() {
 }
 
 function setStore(store, value) {
-  globalThis.localStorage.setItem(store, JSON.stringify(value));
+  return dbSetAll(store, value);
 }
 
 function setStoreGet(store) {
-  return JSON.parse(globalThis.localStorage.getItem(store) || '[]');
+  return dbGetAll(store);
 }
 
 function memoryStorage() {

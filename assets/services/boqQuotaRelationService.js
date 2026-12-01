@@ -18,6 +18,7 @@ export function quotaSnapshot(quota = {}, overrides = {}) {
     id: quota.id || '', code: String(overrides.code ?? quota.code ?? '').trim(),
     name: String(overrides.name ?? quota.name ?? '').trim(), feature: String(overrides.feature ?? quota.feature ?? '').trim(),
     unit: String(overrides.unit ?? quota.unit ?? '').trim(), ...parsed, currency: quota.currency || 'CNY',
+    ...(quota.specialty !== undefined ? { specialty: quota.specialty } : {}),
     source: quota.source || '', edition: quota.edition || '', applicableRegion: quota.applicableRegion || '',
     priceNote: quota.priceNote || '', lastImport: structuredCloneSafe(overrides.lastImport ?? quota.lastImport ?? null),
     priceTotal: price, breakdown: structuredCloneSafe(overrides.breakdown ?? quota.breakdown ?? {}),

@@ -6,6 +6,7 @@ import { createSerializedKeyCoordinator } from '../utils/requestCoordinator.js?v
 
 const collections = {
   boqRepo: STORES.project_boq, projectRepo: STORES.projects, quotaRepo: STORES.quota_items,
+  versionRepo: STORES.boq_versions,
   projectBoqQuotaRelationRepo: STORES.project_boq_quota_relations, dataCandidateRepo: STORES.data_candidates,
   boqLibraryRepo: STORES.boq_library_items, boqLibraryQuotaRelationRepo: STORES.boq_library_quota_relations,
   resourceRepo: STORES.resource_items, resourcePriceRepo: STORES.resource_prices, quotaResourceUsageRepo: STORES.quota_resource_usages,

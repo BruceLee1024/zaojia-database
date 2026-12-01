@@ -3,13 +3,14 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
-import { exportImportTemplate, parseImportFile, QUOTA_EXPORT_HEADERS, quotaExportRows } from '../assets/data/excel.js?v=6.15';
+import { exportBoqLibraryExcel, exportImportTemplate, parseImportFile, QUOTA_EXPORT_HEADERS, quotaExportRows } from '../assets/data/excel.js?v=6.15';
+import { BOQ_SNAPSHOT_SHEET } from '../assets/data/boqLibraryWorkbook.js?v=6.15';
 import { buildHeaderTree, detectImportRegions } from '../assets/data/importEngine.js?v=6.15';
 import { boqLibraryQuotaRelationRepo, boqLibraryRepo, boqRepo, projectRepo, quotaRepo, resourcePriceRepo, resourceRepo, quotaResourceUsageRepo } from '../assets/data/repository.js?v=6.15';
 import { getImportSchema } from '../assets/services/importSchemaService.js?v=6.15';
 import { analyzeImport, commitImport, planImport, recoverImportBatch, reviewResourceImport } from '../assets/services/importWorkflowService.js?v=6.15';
 
-import { dataCandidateRepo, dataFactRepo, projectBoqQuotaRelationRepo, dbGetAll, dbSetAll } from '../assets/data/repository.js?v=6.15';
+import { dataCandidateRepo, dataFactRepo, dataQualityReportRepo, dataJobRepo, projectBoqQuotaRelationRepo, versionRepo, dbGetAll, dbSetAll } from '../assets/data/repository.js?v=6.15';
 import { dataEngineService } from '../assets/services/dataEngineService.js?v=6.15';
 import { versionService } from '../assets/services/versionService.js?v=6.15';
 import { listImportBatches } from '../assets/data/importRepository.js?v=6.15';
@@ -19,6 +20,9 @@ import { createLegacyJsonBackup, createZipBackup, restoreLegacyJsonBackup, resto
 import { quotaService } from '../assets/services/quotaService.js?v=6.15';
 import { quotaEditValues } from '../assets/utils/quotaEditing.js?v=6.15';
 import { boqService } from '../assets/services/boqService.js?v=6.15';
+import { boqLibraryService } from '../assets/services/boqLibraryService.js?v=6.15';
+import { suggestBoqDraft, suggestMissingPrices } from '../assets/services/aiAssistService.js?v=6.15';
+import { tryLocalCommand } from '../assets/ai/localCommands.js?v=6.15';
 import { quotaResourceService } from '../assets/services/quotaResourceService.js?v=6.15';
 import { resourcePriceService } from '../assets/services/resourcePriceService.js?v=6.15';
 import { resourceService } from '../assets/services/resourceService.js?v=6.15';
@@ -392,6 +396,59 @@ async function quotaEditionsAndRegions() {
   assert.deepEqual(additions.report.rows.map(r => r.status), ['created','created']);
 }
 
+async function strictImportedPricesAndCurrency() {
+  const columns = ['定额编码', '清单名称', '单位'];
+  const q = { id: 'cn', code: 'W1', name: '池壁卷材', unit: 'm²', priceTotal: 1200 };
+  await quotaRepo.replaceAll([q]);
+  const textPrices = sheetPreview([[...columns, '综合单价'],
+    ['W1', q.name, q.unit, '800～1,200'], ['W2', '询价说明', 'm²', '待询价（2026年）']], 'quota');
+  assert.equal(textPrices.counts.valid, 0);
+  assert.deepEqual(textPrices.rows.map(row => row.issues[0].code), ['invalid_price','invalid_price']);
+  const mixed = sheetPreview([[...columns, '综合单价'], ['科学计数', '测试单价', '项', '1.25e3'],
+    ['调减', '调减人工', '项', '（￥1,200.50）'], ['空白', '待补金额', '项', '—'], ['免收', '明确零价', '项', 0]], 'quota');
+  await commitImport(mixed);
+  assert.deepEqual((await quotaRepo.all()).slice(1).map(item => [item.priceTotal, item.priceStatus]),
+    [[1250,'available'],[-1200.5,'adjustment'],[0,'missing'],[0,'zero']]);
+  const dollar = sheetPreview([[...columns, '综合单价(USD)'], [q.code,q.name,q.unit,12]], 'quota');
+  assert.equal(dollar.rows[0].data.currency, 'USD');
+  assert.equal((await planImport(dollar)).report.rows[0].status, 'created');
+  await commitImport(dollar);
+  assert.equal((await quotaRepo.findById('cn')).priceTotal, 1200);
+  assert.equal((await quotaRepo.all()).find(item => item.currency === 'USD').priceTotal, 12);
+  for (const [header, value, currency] of [['综合单价(USD)',12,'CNY'],['综合单价','USD 12','CNY'],['综合单价(EUR)',15,'']]) {
+    const invalid = sheetPreview([[...columns,header,'币种'], [q.code,q.name,q.unit,value,currency]], 'quota');
+    assert.equal(invalid.rows[0].importable, false);
+    assert.equal(invalid.rows[0].issues[0].code, 'invalid_currency');
+  }
+  await projectRepo.replaceAll([{id:'p',name:'人民币项目',currency:'CNY'}]);
+  await boqRepo.upsert({id:'keep',projectId:'p',name:'已有报价',qty:2,unitPrice:60,amount:120});
+  const foreignBoq = sheetPreview([['清单编码','项目名称','单位','工程量','综合单价(USD)'],['C1','待换汇清单','项',2,12]]);
+  const result = await commitImport(foreignBoq,{projectId:'p',mode:'replace'});
+  assert.equal(result.rows[0].issues[0].code,'boq_currency_mismatch');
+  assert.deepEqual((await boqRepo.byProject('p')).map(line => [line.id,line.amount]), [['keep',120]]);
+}
+
+async function durableQuotaImportChoices() {
+  const header = ['定额编码','清单名称','单位','综合单价','适用地区','定额版本'];
+  const q = { id: 'cn', code:'W1', name:'池壁卷材', unit:'m²', priceTotal:1200, applicableRegion:'四川', edition:'2024' };
+  await quotaRepo.replaceAll([q, {...q,id:'other',applicableRegion:'浙江',edition:'2026'}]);
+  const preview = sheetPreview([header, [q.code,q.name,q.unit,9000], ['W2','其它材料','项',250]], 'quota');
+  const id = preview.rows[0].id;
+  const skip = { choices: { [id]:'skip' } };
+  const previous = await planImport(preview, skip);
+  assert.equal(previous.report.rows[0].status, 'skipped');
+  await quotaRepo.remove('other');
+  await assert.rejects(commitImport(preview, { ...skip, expectedSignature: previous.signature }), { code: 'IMPORT_REVIEW_CHANGED' });
+  assert.equal((await planImport(preview, { choices: { [id]:'other' } })).report.rows[0].status, 'conflict');
+  await commitImport(preview, skip);
+  assert.equal((await quotaRepo.findById('cn')).priceTotal, 1200);
+  const overlaps = sheetPreview([header, [q.code,q.name,q.unit,1400,'',q.edition],
+    ['',q.name,q.unit,9000,q.applicableRegion,q.edition]], 'quota');
+  assert.deepEqual((await planImport(overlaps)).report.rows.map(row => row.status), ['conflict','conflict']);
+  await commitImport(overlaps, { choices: { [overlaps.rows[1].id]:'skip' } });
+  assert.equal((await quotaRepo.findById('cn')).priceTotal, 1400);
+}
+
 async function concurrentQuotaEdits() {
   const original = await quotaService.save({ name: '定额并行核价', unit: '100m²', priceTotal: 80, work: '', edition: '2024' });
   const base = quotaEditValues(original);
@@ -413,6 +470,23 @@ async function concurrentQuotaEdits() {
   await quotaService.save({ ...old, priceTotal: 0 }, { editBase: old });
   const corrected = await quotaService.save({ ...old, rule: '按项计取' }, { editBase: old });
   assert.deepEqual([corrected.priceStatus, corrected.rule, corrected.priceHistory.length], ['zero', '按项计取', 1]);
+}
+
+async function concurrentStandardBoqEdits() {
+  const quota = { id:'q', code:'Q1', name:'池壁防水', unit:'100m²', priceTotal:1200 };
+  await quotaRepo.replaceAll([quota]);
+  const saved = await boqLibraryService.save({ name:'池壁', code:'L1', unit:'m²', defaultQty:200, quotaItemIds:['q'] });
+  const base = await boqLibraryService.get(saved.id);
+  const header = ['层级','编码','名称','单位','工程量','综合单价'];
+  await commitImport(sheetPreview([header, ['清单','L1','池壁','m²',200,15],
+    ['定额','Q1',quota.name,quota.unit,2,1500]], 'boq_quota_bundle'));
+  await boqLibraryService.save({ ...base, note:'只补备注' }, { editBase: base });
+  const latest = await boqLibraryService.get(saved.id);
+  assert.deepEqual([latest.note,latest.referenceUnitPrice,latest.quotaRelations[0].quotaSnapshot.priceTotal], ['只补备注',15,1500]);
+  assert.equal(latest.sourceUnitPrice, 15);
+  await assert.rejects(boqLibraryService.save({ ...base, defaultQty:800 }, { editBase: base }), { code:'BOQ_LIBRARY_EDIT_CONFLICT' });
+  await assert.rejects(boqLibraryService.save({ ...base, note:'并发备注' }, { editBase: base }), { code:'BOQ_LIBRARY_EDIT_CONFLICT' });
+  assert.equal((await boqLibraryService.get(saved.id)).defaultQty, 200);
 }
 
 async function receiptsAndRecovery() {
@@ -594,6 +668,44 @@ async function quotaReplacementsAndLineReferences() {
   await assert.rejects(quotaService.save({ id: 'mass', unit: '0kg' }), /计价基数/);
 }
 
+async function quotaUnitAndCurrencyAcrossEntryPoints() {
+  const project = { id: 'p', name: '复核水厂', currency: 'CNY' };
+  const quota = { id: 'cn', code: 'W1', name: '池壁卷材防水', unit: '100m²', priceTotal: 1200 };
+  await projectRepo.replaceAll([project]);
+  await quotaRepo.replaceAll([{ ...quota, id: 'fx', currency: 'USD', priceTotal: 300 }, quota]);
+  const template = await boqLibraryService.save({ name: quota.name, unit: 'm²', defaultQty: 200, quotaItemIds: ['cn'] });
+  const line = await boqLibraryService.applyToProject(template.id, 'p');
+  const updated = await boqService.update(line.id, { unit: '100m²', qty: 2 });
+  assert.deepEqual([updated.unitPrice, updated.amount], [1200, 2400]);
+  assert.equal((await projectBoqQuotaRelationRepo.byBoqLine(line.id))[0].quantityValue, 1);
+  await assert.rejects(boqService.update(line.id, { unit: 't' }), /换算/);
+  assert.equal((await boqRepo.findById(line.id)).unit, '100m²');
+  const previousConfirm = globalThis.confirm, previousAlert = globalThis.alert;
+  const messages = [];
+  try {
+    globalThis.confirm = () => true;
+    globalThis.alert = message => messages.push(message);
+    const command = await tryLocalCommand('给复核水厂加池壁卷材防水 200 m²');
+    await command.actions[0].onClick();
+  } finally {
+    globalThis.confirm = previousConfirm;
+    globalThis.alert = previousAlert;
+  }
+  assert.match(messages[0], /已新增/);
+  const added = (await boqRepo.byProject('p')).at(-1);
+  assert.deepEqual([added.quotaItemId, added.qty, added.unit, added.amount], ['cn', 200, 'm²', 2400]);
+  const draft = await suggestBoqDraft(project, quota.name);
+  assert.deepEqual(draft.suggestions.map(row => row.quotaId), ['cn']);
+  const missing = await suggestMissingPrices([{ id: 'mp', projectId: 'p', name: quota.name, unit: 'm²' }], { project });
+  assert.equal(missing.suggestions[0].suggestedPrice, 12);
+  await assert.rejects(boqService.importLines('p', [{ ...quota, quotaItemId: 'fx', qty: 2, unitPrice: 300 }]), /币种/);
+  await quotaRepo.upsert({ ...quota, id: 'later', priceTotal: 1300, edition: '2026' });
+  const imported = await boqService.importLines('p', [{ ...quota, quotaItemId: 'later', qty: 2, unitPrice: 1300 }]);
+  assert.deepEqual([imported.lines[0].quotaItemId, imported.lines[0].amount], ['later', 2600]);
+  const [snapshot] = await projectBoqQuotaRelationRepo.byBoqLine(imported.lines[0].id);
+  assert.deepEqual([snapshot.quotaItemId, snapshot.quotaSnapshot.edition], ['later', '2026']);
+}
+
 async function bundleVariantsAndPriceOnlySync() {
   const original = { id: 'q', code: 'Q1', name: '池壁卷材', unit: '10m²', feature: '3 mm', priceTotal: 80, useBreakdown: true, breakdown: { 人工: 30, 材料: 50 } };
   await quotaRepo.replaceAll([original]);
@@ -618,6 +730,97 @@ async function bundleVariantsAndPriceOnlySync() {
   const [relation] = await boqLibraryQuotaRelationRepo.all();
   assert.deepEqual([quota.priceTotal, quota.breakdown.人工, quota.breakdown.材料, relation.quotaSnapshot.breakdown.材料, relation.quantityValue], [100,45,35,35,.1]);
   assert.equal((await quotaRepo.all()).length, 2);
+}
+
+async function bundleKeepsExplicitTotalWithoutParentQuantity() {
+  const h = ['层级','编码','名称','单位','工程量','综合单价','合价'];
+  const preview = sheetPreview([h, ['清单','L1','池壁防水','m²','',120],
+    ['定额','Q1','防水实际用量','m²',3,120]], 'boq_quota_bundle');
+  const receipt = await commitImport(preview);
+  assert.match(receipt.rows[1].issues[0].message, /总套用量/);
+  const [item] = await boqLibraryRepo.all();
+  const [link] = await boqLibraryQuotaRelationRepo.byBoqLibraryItem(item.id);
+  assert.deepEqual([link.quantityBasis,link.quantityValue,link.sourceQty,link.sourceAmount], ['total',3,3,null]);
+  await projectRepo.replaceAll([{ id:'p', name:'项目' }]);
+  await assert.rejects(boqLibraryService.applyToProject(item.id, 'p'), /工程量/);
+  await boqLibraryService.save({ id:item.id, defaultQty:10 });
+  const line = await boqLibraryService.applyToProject(item.id, 'p');
+  assert.deepEqual([line.unitPrice, line.amount], [36,360]);
+}
+
+async function standardBoqExcelPreservesEverySnapshot() {
+  const base = { id:'q', code:'W01', name:'卷材防水', unit:'100m²', priceTotal:1200, applicableRegion:'四川', edition:'2024' };
+  await quotaRepo.replaceAll([base, {...base, id:'other', applicableRegion:'浙江', edition:'2026', priceTotal:2600}]);
+  const source = { sourceName: '不同报价'.repeat(9000) + '📄', rowNumber:4 };
+  const library = await boqLibraryService.save({ code:'L1', name:'池壁防水', defaultQty:200, unit:'m²',
+    quotaRelations: [
+      { quotaItemId:'q', quantityBasis:'per_unit', quantityValue:0.01, quotaSnapshot:base, source },
+      { quotaItemId:'q', quantityBasis:'total', quantityValue:2, adjustmentFactor:0.5, quotaSnapshot:{...base, priceTotal:1200} },
+    ] });
+  assert.equal((await boqLibraryService.get(library.id)).referenceUnitPrice, 18);
+  let exported;
+  const originalWriteFile = XLSX.writeFile;
+  XLSX.writeFile = book => { exported = book; };
+  try { await exportBoqLibraryExcel(await boqLibraryService.list()); }
+  finally { XLSX.writeFile = originalWriteFile; }
+  const details = XLSX.utils.sheet_to_json(exported.Sheets[BOQ_SNAPSHOT_SHEET], { header:1 });
+  assert.ok(details.length > 2, 'large snapshots are split to fit Excel cells');
+  const file = xlsxFile(exported);
+  await boqLibraryRepo.replaceAll([]);
+  await boqLibraryQuotaRelationRepo.replaceAll([]);
+  await quotaRepo.update('q',{priceTotal:2500});
+  const preview = await previewFile(file,'boq_library');
+  assert.equal(preview.counts.valid, 1);
+  const plan = await planImport(preview);
+  assert.equal(plan.report.rows[0].snapshotChanges.after.length, 2);
+  await commitImport(preview,{expectedSignature:plan.signature});
+  const [restored] = await boqLibraryService.list();
+  assert.equal(restored.referenceUnitPrice, 18);
+  assert.deepEqual(restored.quotaRelations.map(link => [link.quotaItemId,link.quantityBasis,link.quantityValue,link.adjustmentFactor,link.quotaSnapshot.priceTotal]),
+    [['q','per_unit',0.01,1,1200],['q','total',2,0.5,1200]]);
+  assert.deepEqual(restored.quotaRelations[0].source,source);
+
+  await quotaRepo.replaceAll([]);
+  await commitImport(preview);
+  const [detached] = await boqLibraryService.list();
+  assert.ok(detached.quotaRelations.every(link => link.referenceStatus === 'snapshot' && !link.quotaItemId));
+  await projectRepo.upsert({id:'p',name:'临时项目'});
+  assert.equal((await boqLibraryService.applyToProject(detached.id,'p')).amount, 3600);
+  const damaged = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(damaged, exported.Sheets['清单库'], '清单库');
+  assert.equal((await previewFile(xlsxFile(damaged),'boq_library')).rows[0].issues[0].code, 'invalid_quota_snapshot');
+}
+
+async function interruptedVersionRestoreKeepsWorkingDraft() {
+  await projectRepo.upsert({ id:'p', name:'检测工程' });
+  await quotaRepo.upsert({ id:'q', name:'整项检测', unit:'项', priceTotal:100 });
+  const template = await boqLibraryService.save({ name:'池壁检测', unit:'m²', defaultQty:3,
+    quotaRelations:[{ quotaItemId:'q', quantityBasis:'total', quantityValue:1 }] });
+  const line = await boqLibraryService.applyToProject(template.id,'p');
+  const version = await versionService.createFromCurrent('p');
+  await boqService.update(line.id, { factor:1.5 });
+  const repos = [boqRepo, projectBoqQuotaRelationRepo, projectRepo, versionRepo, dataCandidateRepo, dataFactRepo, dataQualityReportRepo, dataJobRepo];
+  const state = () => Promise.all(repos.map(repo => repo.all()));
+  const before = await state();
+  const adapter = window.idbKeyval, set = adapter.set;
+  let interrupted = false;
+  adapter.set = async (key, value) => {
+    if (key.endsWith(':project_boq_quota_relations') && !interrupted) {
+      interrupted = true;
+      throw new Error('模拟定额关系写入中断');
+    }
+    return set(key,value);
+  };
+  try { await assert.rejects(versionService.restore(version.id), /写入中断/); }
+  finally { adapter.set = set; }
+  assert.equal(interrupted,true);
+  assert.deepEqual(await state(),before);
+  const restored = await versionService.restore(version.id);
+  assert.deepEqual([restored.totalCost,restored.backup.totalCost], [100,150]);
+  const [updated] = await boqRepo.byProject('p');
+  assert.notEqual(updated.id,line.id);
+  assert.equal((await projectBoqQuotaRelationRepo.byBoqLine(updated.id)).length,1);
+  assert.equal((await boqService.update(updated.id,{qty:4})).amount,100);
 }
 
 async function resourceCopiesAndBackups() {
@@ -675,8 +878,10 @@ async function resourceCopiesAndBackups() {
 }
 
 const regressionCases = {
-  quotaExcelAndPriceTrace, quotaReplacementsAndLineReferences, bundleVariantsAndPriceOnlySync, resourceCopiesAndBackups,
-  amountLineageAndVersions, quotaIdentitiesAndImpact, quotaEditionsAndRegions, concurrentQuotaEdits, receiptsAndRecovery, rollbackAndUncertainty,
+  quotaExcelAndPriceTrace, quotaReplacementsAndLineReferences, quotaUnitAndCurrencyAcrossEntryPoints, bundleVariantsAndPriceOnlySync,
+  bundleKeepsExplicitTotalWithoutParentQuantity, standardBoqExcelPreservesEverySnapshot, interruptedVersionRestoreKeepsWorkingDraft, resourceCopiesAndBackups,
+  amountLineageAndVersions, quotaIdentitiesAndImpact, quotaEditionsAndRegions, strictImportedPricesAndCurrency, durableQuotaImportChoices,
+  concurrentQuotaEdits, concurrentStandardBoqEdits, receiptsAndRecovery, rollbackAndUncertainty,
   ambiguousBundleKeepsExistingRelations, resourceTransactionFailure,
   bundleParentBoundaries, conflictingMaterialCode, preserveExistingLibraryLinks, explicitZeroProjectAmount,
   resourceTemplateFieldsAndPercentage, priceValidityPeriods, bareMaterialCsv, largeHeaderGrid,

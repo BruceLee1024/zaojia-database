@@ -11,7 +11,7 @@ import { normalizeSpecialty } from '../utils/specialty.js?v=6.15';
 import { mergeQuotaEdit } from '../utils/quotaEditing.js?v=6.15';
 import { getDataProfile } from '../data/storage.js?v=6.15';
 
-import { quotaIdentity, quotaMatchesQualifiers, quotaImportCurrency, indexIdentities, resolveImportMatch, importFieldChanges } from './importIdentity.js?v=6.15';
+import { quotaIdentity, quotaMatchesQualifiers, quotaImportCurrency, indexIdentities, resolveImportMatch, importMatchOption, importFieldChanges } from './importIdentity.js?v=6.15';
 
 export const quotaService = {
   /** 列出所有定额，支持分类/关键字过滤 */
@@ -157,9 +157,17 @@ export const quotaService = {
       return result;
     }
 
-    inputRows.forEach((input, idx) => {
-      const original = sourceRows?.[idx];
+    const inputs = inputRows.map((input, index) => {
+      const original = sourceRows?.[index];
       const kind = original ? detectRowKind(original) : input ? 'quota' : 'unknown';
+      const item = kind === 'quota' ? original ? rowToQuotaItem(original) : input : null;
+      const identity = item && quotaIdentity(item);
+      const match = item && resolveImportMatch((byIdentity.get(identity) || []).filter(target => quotaMatchesQualifiers(target, item)), choices[input?.rowId]);
+      return { input, original, kind, item, identity, match };
+    });
+    const matchedTargets = indexIdentities(inputs.filter(({ item, match }) => item?.name && !item.invalidPrice
+      && !item.invalidCurrency && match?.existing), entry => entry.match.existing.id);
+    inputs.forEach(({ input, original, kind, item, identity, match: preflight }, idx) => {
       if (kind === 'boq') {
         result.skipped++;
         result.rows.push({ index: idx, status: 'skipped', issues: [{ severity: 'warning', message: '工程量清单行' }] });
@@ -172,29 +180,40 @@ export const quotaService = {
         result.warnings.push(`第 ${idx + 2} 行无法识别表头或缺少清单名称。`);
         return;
       }
-      const item = original ? rowToQuotaItem(original) : input;
       if (!item.name) {
         result.failed++;
         result.rows.push({ index: idx, status: 'error', issues: [{ severity: 'error', message: '缺少清单名称' }] });
         result.warnings.push(`第 ${idx + 2} 行缺少清单名称，未导入。`);
         return;
       }
+      if (item.invalidPrice) {
+        result.failed++;
+        result.rows.push({ index: idx, status: 'error', issues: [{ severity: 'error', message: '综合单价须为单个数值，请核对原表' }] });
+        return;
+      }
       const specialty = normalizeSpecialty(item.specialty);
       const currency = quotaImportCurrency(item.currency);
-      if (!currency) {
+      if (!currency || item.invalidCurrency) {
         result.failed++;
         result.rows.push({ index: idx, status: 'error', issues: [{ severity: 'error', message: '无法识别定额币种' }] });
         return;
       }
-      const identity = quotaIdentity(item);
       const variants = byIdentity.get(identity) || [];
-      const match = resolveImportMatch(variants.filter(target => quotaMatchesQualifiers(target, item)), choices[input?.rowId]);
+      const match = preflight?.status || preflight?.existing ? preflight
+        : resolveImportMatch(variants.filter(target => quotaMatchesQualifiers(target, item)), choices[input?.rowId]);
       if (match.status) {
         result[match.status === 'conflict' ? 'failed' : 'skipped']++;
         result.rows.push({ index: idx, ...match, issues: [{ severity: match.status === 'conflict' ? 'error' : 'warning', message: match.message }] });
         return;
       }
       const exist = match.existing;
+      if (exist && updateExisting && matchedTargets.get(exist.id)?.length > 1) {
+        result.failed++;
+        result.rows.push({ index: idx, status: 'conflict', targetId: exist.id,
+          alternatives: match.alternatives || [importMatchOption(exist)],
+          issues: [{ code: 'quota_duplicate_target', severity: 'error', message: '同批多行会更新这一条定额，请跳过其余行或修正原表身份字段' }] });
+        return;
+      }
       if (exist && !updateExisting) {
         result.skipped++;
         result.rows.push({ index: idx, status: 'skipped', targetId: exist.id, alternatives: match.alternatives, issues: [{ severity: 'warning', message: '已关闭更新已有定额' }] });

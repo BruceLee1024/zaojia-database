@@ -69,7 +69,7 @@ export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表�
           const match = matches[index];
           const status = match.status || 'skipped';
           result[status === 'conflict' ? 'failed' : 'skipped']++;
-          result.rows.push({ index: rowIndex.get(row), status, alternatives: match.alternatives, targetId: match.existing?.id,
+          result.rows.push({ index: rowIndex.get(row), status, alternatives: match.alternatives, matchChoice: match.matchChoice, targetId: match.existing?.id,
             issues: [{ severity: status === 'conflict' ? 'error' : 'warning', message: match.message || (group.hasInvalidChild ? '同组定额有无效行，保留原套用关系' : '同组记录未确认，保留原套用关系') }] });
         });
         return;
@@ -129,18 +129,24 @@ export async function importBoqQuotaBundle(rows = [], { sourceName = '组合表�
         const parentQty = Number(raw.qty || 0);
         const childQty = finiteAmount(child.qty);
         const ratio = quotaUnitsPerLineUnit(raw.unit, child.unit);
-        const suppliedQty = child.qtyProvided ?? childQty !== null;
-        const quantityValue = parentQty > 0 && suppliedQty ? childQty / parentQty : ratio ?? 0;
-        const snapshot = quotaSnapshot(quota, { unit: child.unit, priceTotal: price, priceProvided: status !== 'missing', breakdown, lastImport: sourceNameAndRow });
+        const suppliedQty = childQty !== null && (child.qtyProvided ?? true);
+        const useTotal = suppliedQty && !(parentQty > 0);
+        const quantityValue = suppliedQty ? (useTotal ? childQty : childQty / parentQty) : ratio ?? 0;
+        const snapshot = quotaSnapshot(quota, { unit: child.unit, priceTotal: price, priceProvided: status !== 'missing', breakdown,
+          ...(provided ? { lastImport: sourceNameAndRow } : {}) });
         const relation = normalizeQuotaRelation({
-          quotaItemId: quota.id, quantityBasis: 'per_unit', quantityValue, adjustmentFactor: 1,
-          quantityStatus: (parentQty > 0 && suppliedQty) || ratio !== null ? 'confirmed' : 'needs_review',
+          quotaItemId: quota.id, quantityBasis: useTotal ? 'total' : 'per_unit', quantityValue, adjustmentFactor: 1,
+          quantityOrigin: suppliedQty ? 'source' : 'unit',
+          quantityStatus: suppliedQty || ratio !== null ? 'confirmed' : 'needs_review',
           quotaSnapshot: snapshot, sourceQty: suppliedQty ? childQty : null, sourceUnitPrice: provided ? price : null, sourceAmount: child.amount,
           source: { ...sourceNameAndRow, parentRowNumber: raw.sourceRowNumber || 0, relationMethod: 'explicit_level', confidence: 'high' },
         }, { ownerId: library.id, order: index });
         result.rows.push({ index: rowIndex.get(child), status: 'created', alternatives: children[index].alternatives, quotaAction, oldPrice, newPrice: quota.priceTotal,
           changes, basis: { unit: snapshot.unit, feature: snapshot.feature, applicableRegion: snapshot.applicableRegion, edition: snapshot.edition, currency: snapshot.currency, price, priceStatus: status, breakdown },
-          issues: sameCodeVariant ? [{ severity: 'warning', message: '同编码的定额依据、规格或计价单位不同，本行单独建项' }] : [],
+          issues: [
+            ...(sameCodeVariant ? [{ severity: 'warning', message: '同编码的定额依据、规格或计价单位不同，本行单独建项' }] : []),
+            ...(useTotal ? [{ severity: 'warning', message: '父清单未提供正工程量，已保留子项总套用量。填写清单工程量后可查看分摊单价' }] : []),
+          ],
           targetType: 'quota', targetId: quota.id, relationId: relation.id, parentRowNumber: raw.sourceRowNumber });
         return relation;
       });
