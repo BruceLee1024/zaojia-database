@@ -808,16 +808,27 @@ function lineCostInputs(line) {
 
 async function costVersionsRestoreHistoricalInputsAndRecoverWorkingDraft() {
   const projectId = 'cost-version-project';
-  await projectRepo.upsert({ id: projectId, name: '设备成本测算' });
+  const historyId = 'cost-history-project';
+  const pricing = { currency: 'CNY', pricingRegion: { province: '江苏' } };
+  await projectRepo.replaceAll([
+    { id: projectId, name: '设备成本测算', ...pricing },
+    { id: historyId, name: '设备历史成本', status: 'archived', ...pricing },
+  ]);
+  const pump = await resourceService.save({ name: '提升泵', unit: '台', resourceType: 'equipment' });
+  const price = await resourcePriceService.save({
+    resourceId: pump.id, sourceType: 'supplier_quote', priceBasis: 'delivered', unitPrice: 600,
+    currency: pricing.currency, region: pricing.pricingRegion, priceDate: '2000-01-01',
+  });
   await boqRepo.replaceAll([
     { id: 'pump', projectId, code: 'EQ01', name: '提升泵', unit: '台', qty: 2, factor: 1, unitPrice: 1000, amount: 2000 },
     { id: 'zero', projectId, code: 'EQ02', name: '随设备提供的配件', unit: '项', qty: 1, factor: 1, unitPrice: 100, amount: 100 },
     { id: 'spare', projectId, code: 'EQ03', name: '备用电机', unit: '台', qty: 1, factor: 1, unitPrice: 250, amount: 250 },
+    { id: 'pump-quote-b', projectId: historyId, code: 'EQ01', name: '提升泵', unit: '台', costUnitPrice: 700 },
   ]);
   await costEstimationService.updateLine('pump', {
     costUnitPrice: 600,
     costSource: 'resource',
-    costSourceRef: { id: 'pump-quote-a', type: 'resource', label: '提升泵厂家报价', unitPrice: 600, priceBasis: '到场价', breakdown: { 设备: 570, 运费: 30 } },
+    costSourceRef: { id: `resource:${price.id}`, sourceId: price.id, type: 'resource', label: '提升泵厂家报价', unitPrice: 600 },
     costReviewStatus: 'reviewed',
     costNote: '按第一轮厂家报价覆价',
   });
@@ -837,7 +848,7 @@ async function costVersionsRestoreHistoricalInputsAndRecoverWorkingDraft() {
   await costEstimationService.updateLine('pump', {
     costUnitPrice: 700,
     costSource: 'history',
-    costSourceRef: { id: 'history:pump-quote-b', type: 'history', label: '历史项目提升泵', unitPrice: 700 },
+    costSourceRef: { id: 'history:pump-quote-b', sourceId: 'pump-quote-b', type: 'history', label: '历史项目提升泵', unitPrice: 700 },
     costReviewStatus: 'pending',
     costNote: '第二轮依据待复核',
   });
@@ -870,7 +881,12 @@ async function legacyVersionsOnlyCarryConfirmedLineCosts() {
   const line = (id, code, name, unit, extra = {}) => ({ id, code, name, unit, projectId, qty: 2, factor: 1, unitPrice: 1000, amount: 2000, ...extra });
   const gateValve = id => line(id, 'C', '闸阀', '个', { feature: 'DN100 法兰连接' });
   const liner = (id, unit, sourceUnitName) => line(id, 'F', '衬板', unit, { feature: '3 mm', sourceUnitName });
-  await projectRepo.upsert({ id: projectId, name: '旧报价版本恢复' });
+  const historyId = 'legacy-history-project';
+  const pricing = { currency: 'CNY', pricingRegion: { province: '江苏' } };
+  await projectRepo.replaceAll([
+    { id: projectId, name: '旧报价版本恢复', ...pricing },
+    { id: historyId, name: '旧报价覆价依据', status: 'archived', ...pricing },
+  ]);
   await versionRepo.upsert({
     id: 'legacy-version', projectId, name: '无成本快照的历史报价',
     lines: [
@@ -890,12 +906,15 @@ async function legacyVersionsOnlyCarryConfirmedLineCosts() {
     liner('current-liner', '平方米', '泵房'),
     liner('other-liner', '平方米', '进水井'),
   ];
-  await boqRepo.replaceAll(present);
+  const history = present.map((row, index) => ({
+    ...row, id: `historical-${row.id}`, projectId: historyId, costUnitPrice: 600 + index * 100,
+  }));
+  await boqRepo.replaceAll([...present, ...history]);
   for (const [index, row] of present.entries()) {
     await costEstimationService.updateLine(row.id, {
       costUnitPrice: 600 + index * 100,
       costSource: 'history',
-      costSourceRef: { id: `history:${row.id}`, type: 'history', label: `历史成本 ${row.name}`, unitPrice: 600 + index * 100 },
+      costSourceRef: { id: `history:${history[index].id}`, sourceId: history[index].id, type: 'history', label: `历史成本 ${row.name}`, unitPrice: 600 + index * 100 },
       costReviewStatus: 'reviewed',
       costNote: `当前工作稿 ${row.id}`,
     });
