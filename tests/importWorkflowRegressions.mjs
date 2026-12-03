@@ -12,7 +12,6 @@ import { analyzeImport, commitImport, planImport, recoverImportBatch, reviewReso
 
 import { dataCandidateRepo, dataFactRepo, dataQualityReportRepo, dataJobRepo, indicatorRepo, projectLifecycleEventRepo, projectBoqQuotaRelationRepo, versionRepo, dbGetAll, dbSetAll } from '../assets/data/repository.js?v=6.15';
 import { dataEngineService } from '../assets/services/dataEngineService.js?v=6.15';
-import { projectService } from '../assets/services/projectService.js?v=6.15';
 import { versionService } from '../assets/services/versionService.js?v=6.15';
 import { listImportBatches } from '../assets/data/importRepository.js?v=6.15';
 import { setDataProfile } from '../assets/data/storage.js?v=6.15';
@@ -21,6 +20,7 @@ import { createLegacyJsonBackup, createZipBackup, restoreLegacyJsonBackup, resto
 import { quotaService } from '../assets/services/quotaService.js?v=6.15';
 import { quotaEditValues } from '../assets/utils/quotaEditing.js?v=6.15';
 import { boqService } from '../assets/services/boqService.js?v=6.15';
+import { projectService } from '../assets/services/projectService.js?v=6.15';
 import { costEstimationService, hasCostPrice } from '../assets/services/costEstimationService.js?v=6.15';
 import { boqLibraryService } from '../assets/services/boqLibraryService.js?v=6.15';
 import { suggestBoqDraft, suggestMissingPrices } from '../assets/services/aiAssistService.js?v=6.15';
