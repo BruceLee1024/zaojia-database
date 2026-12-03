@@ -204,10 +204,6 @@ export function lineKey(line) {
   return line.quotaItemId || (line.resourceItemId ? `resource:${line.resourceItemId}` : '') || [line.code, line.name, line.feature, line.unit].map(v => v || '').join('|');
 }
 
-function snapshotQuoteProject(project) {
-  return Object.fromEntries(QUOTE_PROJECT_FIELDS.map(field => [field, cloneValue(project[field] ?? '')]));
-}
-
 function snapshotLine(line, quotaRelations = line.quotaRelations || []) {
   const copy = {};
   LINE_FIELDS.forEach(field => {
@@ -289,4 +285,8 @@ function groupLabel(id) {
 
 function formatMoney(value) {
   return `¥${Number(value || 0).toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`;
+}
+
+function snapshotQuoteProject(project) {
+  return Object.fromEntries(QUOTE_PROJECT_FIELDS.map(field => [field, cloneValue(project[field] ?? '')]));
 }
