@@ -3,7 +3,7 @@ import { projectRepo, quotaRepo, boqRepo, boqLibraryRepo, projectBoqQuotaRelatio
 import { boqService, groupForLine } from '../services/boqService.js?v=6.15';
 import { boqLibraryService } from '../services/boqLibraryService.js?v=6.15';
 import { projectService } from '../services/projectService.js?v=6.15';
-import { versionService, defaultVersionName, exportVersionDiffText } from '../services/versionService.js?v=6.15';
+import { versionService, defaultVersionName, exportVersionDiffText, hasCostSnapshot } from '../services/versionService.js?v=6.15';
 import { suggestBoqDraft, suggestBoqLine, suggestMissingPrices, suggestVersionSummary, reviewQuote } from '../services/aiAssistService.js?v=6.15';
 import { getAIConfig } from '../services/aiService.js?v=6.15';
 import { openReview } from './experience.js?v=6.15';
@@ -1509,7 +1509,7 @@ function saveVersion(projectId, original = null) {
       <label class="block">${original ? '校正依据（原始表格、行号及原因）' : '备注'}
         <textarea id="ver_note" rows="3" class="mt-1 w-full border rounded px-2 py-1.5" placeholder="例如：调整设备单价后提交业主"></textarea>
       </label>
-      <div class="text-xs text-gray-500">版本保存为不可变快照；后续修改当前清单不会影响已保存版本。</div>
+      <div class="text-xs text-gray-500">版本会一并保存当前清单、成本覆价、复核状态和取费参数。</div>
     </div>
   `, `
     <button onclick="window.__modalClose ? window.__modalClose() : document.getElementById('modal').classList.add('hidden')" class="px-3 py-1.5 text-sm border rounded">取消</button>
@@ -1630,7 +1630,10 @@ async function manageVersions(projectId) {
     if (btn.disabled) return;
     const version = await versionService.get(btn.dataset.restoreVer);
     if (!version) return;
-    if (!confirm(`恢复「${version.name}」会覆盖当前项目清单，但不会删除任何历史版本。确定恢复？`)) return;
+    const costDetails = hasCostSnapshot(version)
+      ? '成本覆价、复核状态和取费参数将按该版本恢复。'
+      : '此旧版本没有成本快照。仅沿用行身份可确认且单位一致的成本信息，取费继续使用当前参数。其余成本可从恢复前备份找回。';
+    if (!confirm(`恢复「${version.name}」将替换当前项目清单，有工作稿数据时会先创建备份。\n\n${costDetails}\n\n确定恢复？`)) return;
     btn.disabled = true;
     try {
       const result = await versionService.restore(version.id);
