@@ -69,6 +69,7 @@ export const boqService = {
     const copy = {
       ...cloneSnapshot(source),
       id: newId,
+      versionOriginLineId: newId,
       copiedFromBoqLineId: source.id,
       copiedAt,
     };

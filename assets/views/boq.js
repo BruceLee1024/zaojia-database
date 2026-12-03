@@ -3,7 +3,7 @@ import { projectRepo, quotaRepo, boqRepo, boqLibraryRepo, projectBoqQuotaRelatio
 import { boqService, groupForLine } from '../services/boqService.js?v=6.15';
 import { boqLibraryService } from '../services/boqLibraryService.js?v=6.15';
 import { projectService } from '../services/projectService.js?v=6.15';
-import { versionService, defaultVersionName, exportVersionDiffText, hasCostSnapshot } from '../services/versionService.js?v=6.15';
+import { versionService, defaultVersionName, exportVersionDiffText, hasCostSnapshot, versionLineLabel, versionChangeValue } from '../services/versionService.js?v=6.15';
 import { suggestBoqDraft, suggestBoqLine, suggestMissingPrices, suggestVersionSummary, reviewQuote } from '../services/aiAssistService.js?v=6.15';
 import { getAIConfig } from '../services/aiService.js?v=6.15';
 import { openReview } from './experience.js?v=6.15';
@@ -1613,8 +1613,11 @@ async function manageVersions(projectId) {
     const left = document.getElementById('ver_left').value;
     const right = document.getElementById('ver_right').value;
     if (!left || !right || left === right) { toast('请选择两个不同版本', 'error'); return; }
-    const diff = await versionService.compare(left, right);
-    showVersionDiff(diff, projectId);
+    try {
+      showVersionDiff(await versionService.compare(left, right), projectId);
+    } catch (error) {
+      toast(error.message || '无法对比报价版本', 'error');
+    }
   };
   document.querySelectorAll('[data-view-ver]').forEach(btn => btn.onclick = async () => {
     const version = await versionService.get(btn.dataset.viewVer);
@@ -1630,7 +1633,7 @@ async function manageVersions(projectId) {
     if (!version) return;
     const costDetails = hasCostSnapshot(version)
       ? '成本覆价、复核状态和取费参数将按该版本恢复。'
-      : '此旧版本没有成本快照。仅沿用行身份可确认且单位一致的成本信息，取费继续使用当前参数。其余成本可从恢复前备份找回。';
+      : '此旧版本没有成本快照。清单身份、内容和计量单位均可确认时沿用成本，取费沿用当前参数。其余成本可在恢复前备份中查看。';
     if (!confirm(`恢复「${version.name}」将替换当前项目清单，有工作稿数据时会先创建备份。\n\n${costDetails}\n\n确定恢复？`)) return;
     btn.disabled = true;
     try {
@@ -1677,12 +1680,13 @@ function viewVersion(version, projectId) {
 }
 
 function showVersionDiff(diff, projectId) {
+  const diffMoney = value => fmtMoney(value, diff.currency);
   openModal(`版本对比：${diff.left.name} → ${diff.right.name}`, `
     <div class="space-y-4 text-sm">
       <div class="grid grid-cols-4 gap-2">
-        ${versionSummary('版本 A', money(diff.left.totalCost || 0))}
-        ${versionSummary('版本 B', money(diff.right.totalCost || 0))}
-        ${versionSummary('价差', `${diff.totalDelta >= 0 ? '+' : ''}${money(diff.totalDelta)}`)}
+        ${versionSummary('版本 A', diffMoney(diff.left.totalCost || 0))}
+        ${versionSummary('版本 B', diffMoney(diff.right.totalCost || 0))}
+        ${versionSummary('价差', `${diff.totalDelta >= 0 ? '+' : ''}${diffMoney(diff.totalDelta)}`)}
         ${versionSummary('变化项', diff.added.length + diff.removed.length + diff.modified.length)}
       </div>
       <div>
@@ -1690,16 +1694,16 @@ function showVersionDiff(diff, projectId) {
         <div class="grid grid-cols-2 gap-2">
           ${diff.categorySummary.map(row => `<div class="rounded border border-slate-200 bg-white p-3">
             <div class="font-medium text-slate-800">${esc(row.label)}</div>
-            <div class="mt-1 text-xs text-slate-500">${money(row.leftAmount)} → ${money(row.rightAmount)}</div>
-            <div class="mt-1 tabular-nums font-semibold ${row.delta >= 0 ? 'text-red-600' : 'text-teal-700'}">${row.delta >= 0 ? '+' : ''}${money(row.delta)}</div>
+            <div class="mt-1 text-xs text-slate-500">${diffMoney(row.leftAmount)} → ${diffMoney(row.rightAmount)}</div>
+            <div class="mt-1 tabular-nums font-semibold ${row.delta >= 0 ? 'text-red-600' : 'text-teal-700'}">${row.delta >= 0 ? '+' : ''}${diffMoney(row.delta)}</div>
           </div>`).join('') || '<div class="text-slate-400">无分类差异</div>'}
         </div>
       </div>
-      ${diffSection('新增项', diff.added.map(line => lineRowText(line)))}
-      ${diffSection('删除项', diff.removed.map(line => lineRowText(line)))}
+      ${diffSection('新增项', diff.added.map(line => lineRowText(line, diffMoney)))}
+      ${diffSection('删除项', diff.removed.map(line => lineRowText(line, diffMoney)))}
       ${diffSection('修改项', diff.modified.map(item => {
-        const changes = item.changes.map(c => `${c.label}: ${fmtNumber(c.before)} → ${fmtNumber(c.after)}`).join('；');
-        return `${item.right.name}｜${changes}`;
+        const changes = item.changes.map(c => `${c.label} ${versionChangeValue(c.before, c.field, diff.currency)} → ${versionChangeValue(c.after, c.field, diff.currency)}`).join('；');
+        return `${versionLineLabel(item.right)}｜${changes}`;
       }))}
     </div>
   `, `
@@ -1859,10 +1863,12 @@ function versionSummary(label, value) {
   </div>`;
 }
 
-function lineRowText(line) {
-  if (line.amountRule === 'sourceAmount' && line.sourceAmount != null) return `${line.name || '未命名'}｜源表合价 ${money(storedLineAmount(line))}`;
-  if (storedLineAmount(line) !== calculateAmount(line.qty, line.unitPrice, line.factor)) return `${line.name || '未命名'}｜已存合价 ${money(storedLineAmount(line))}`;
-  return `${line.name || '未命名'}｜${fmtNumber(line.qty)} ${line.unit || ''} × ${money(line.unitPrice || 0)} × ${fmtNumber(line.factor)} = ${money(storedLineAmount(line))}`;
+function lineRowText(line, formatMoney) {
+  const label = versionLineLabel(line);
+  const amount = storedLineAmount(line);
+  if (line.amountRule === 'sourceAmount' && line.sourceAmount != null) return `${label}｜源表合价 ${formatMoney(amount)}`;
+  if (amount !== calculateAmount(line.qty, line.unitPrice, line.factor)) return `${label}｜已存合价 ${formatMoney(amount)}`;
+  return `${label}｜${fmtNumber(line.qty)} ${line.unit || ''} × ${formatMoney(line.unitPrice || 0)} × ${fmtNumber(line.factor)} = ${formatMoney(amount)}`;
 }
 
 function formatTime(iso) {

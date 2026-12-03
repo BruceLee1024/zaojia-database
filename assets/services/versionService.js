@@ -1,10 +1,10 @@
 // 报价版本服务：当前清单的不可变快照、恢复与对比
-import { versionRepo } from '../data/repository.js?v=6.15';
+import { projectRepo, versionRepo } from '../data/repository.js?v=6.15';
 import { lineMissingPrice, parseQuotaUnit, unitKey } from '../utils/quotaPricing.js?v=6.15';
 import { calculateCostAmount, hasCostPrice, normalizeCostSettings } from './costEstimationService.js?v=6.15';
 import { indexIdentities } from './importIdentity.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
-import { normalizeCurrency } from '../utils/currency.js?v=6.15';
+import { formatCurrency, normalizeCurrency } from '../utils/currency.js?v=6.15';
 import { storedLineAmount } from '../utils/costing.js?v=6.15';
 import { dataEngineService } from './dataEngineService.js?v=6.15';
 import { groupForLine } from './boqService.js?v=6.15';
@@ -166,31 +166,25 @@ export const versionService = {
       versionRepo.findById(rightId),
     ]);
     if (!left || !right) throw new Error('请选择两个有效版本');
-    const leftMap = mapByLineKey(left.lines || []);
-    const rightMap = mapByLineKey(right.lines || []);
-    const added = [];
-    const removed = [];
+    if (left.projectId !== right.projectId) throw new Error('请选择同一项目的报价版本');
+    const savedCurrency = left.currency || right.currency;
+    const currency = normalizeCurrency(savedCurrency || (await projectRepo.findById(left.projectId))?.currency);
+    if (normalizeCurrency(right.currency, currency) !== currency) throw new Error('报价版本币种不同，无法计算价差');
+    const { pairs, unmatchedLeft, unmatchedRight } = matchVersionLines(left.lines || [], right.lines || []);
     const modified = [];
 
-    rightMap.forEach((rightLine, key) => {
-      const leftLine = leftMap.get(key);
-      if (!leftLine) {
-        added.push(rightLine);
-        return;
-      }
+    for (const [leftLine, rightLine] of pairs) {
       const changes = diffLine(leftLine, rightLine);
-      if (changes.length) modified.push({ key, left: leftLine, right: rightLine, changes });
-    });
-    leftMap.forEach((leftLine, key) => {
-      if (!rightMap.has(key)) removed.push(leftLine);
-    });
+      if (changes.length) modified.push({ key: leftLine.id, left: leftLine, right: rightLine, changes });
+    }
 
     return {
       left,
       right,
+      currency,
       totalDelta: (right.totalCost || 0) - (left.totalCost || 0),
-      added,
-      removed,
+      added: [...unmatchedRight],
+      removed: [...unmatchedLeft],
       modified,
       categorySummary: categoryDiff(left.lines || [], right.lines || []),
     };
@@ -210,23 +204,25 @@ export const versionService = {
 };
 
 export function exportVersionDiffText(diff) {
+  const money = value => formatCurrency(value, diff.currency);
   const lines = [
-    `报价版本对比：${diff.left.name} -> ${diff.right.name}`,
-    `版本A总价：${formatMoney(diff.left.totalCost || 0)}`,
-    `版本B总价：${formatMoney(diff.right.totalCost || 0)}`,
-    `总价变化：${diff.totalDelta >= 0 ? '+' : ''}${formatMoney(diff.totalDelta)}`,
+    `报价版本对比：${diff.left.name} -> ${diff.right.name} (${diff.currency})`,
+    `版本A总价：${money(diff.left.totalCost || 0)}`,
+    `版本B总价：${money(diff.right.totalCost || 0)}`,
+    `总价变化：${diff.totalDelta >= 0 ? '+' : ''}${money(diff.totalDelta)}`,
     '',
     '分类汇总差异',
-    ...diff.categorySummary.map(row => `${row.label}：${formatMoney(row.leftAmount)} -> ${formatMoney(row.rightAmount)}，变化 ${row.delta >= 0 ? '+' : ''}${formatMoney(row.delta)}`),
+    ...diff.categorySummary.map(row => `${row.label}：${money(row.leftAmount)} -> ${money(row.rightAmount)}，变化 ${row.delta >= 0 ? '+' : ''}${money(row.delta)}`),
     '',
     `新增项 ${diff.added.length} 条`,
-    ...diff.added.map(line => `+ ${line.name || '未命名'} ${line.qty || 0}${line.unit || ''} ${formatMoney(storedLineAmount(line))}`),
+    ...diff.added.map(line => `+ ${versionLineLabel(line)} ${line.qty || 0}${line.unit || ''} ${money(storedLineAmount(line))}`),
     '',
     `删除项 ${diff.removed.length} 条`,
-    ...diff.removed.map(line => `- ${line.name || '未命名'} ${line.qty || 0}${line.unit || ''} ${formatMoney(storedLineAmount(line))}`),
+    ...diff.removed.map(line => `- ${versionLineLabel(line)} ${line.qty || 0}${line.unit || ''} ${money(storedLineAmount(line))}`),
     '',
     `修改项 ${diff.modified.length} 条`,
-    ...diff.modified.map(item => `* ${item.right.name || '未命名'}：${item.changes.map(c => `${c.label} ${c.before} -> ${c.after}`).join('；')}`),
+    ...diff.modified.map(item => `* ${versionLineLabel(item.right)}：${item.changes.map(c =>
+      `${c.label} ${versionChangeValue(c.before, c.field, diff.currency)} -> ${versionChangeValue(c.after, c.field, diff.currency)}`).join('；')}`),
   ];
   return lines.join('\n');
 }
@@ -236,8 +232,13 @@ export function defaultVersionName(date = new Date()) {
   return `报价版本 ${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-export function lineKey(line) {
-  return line.quotaItemId || (line.resourceItemId ? `resource:${line.resourceItemId}` : '') || [line.code, line.name, line.feature, line.unit].map(v => v || '').join('|');
+export function versionLineLabel(line) {
+  return [lineScope(line), line.name || '未命名'].filter(Boolean).join('｜');
+}
+
+export function versionChangeValue(value, field, currency) {
+  if (field === 'unitPrice' || field === 'amount') return formatCurrency(value, currency);
+  return typeof value === 'number' ? value.toLocaleString('zh-CN', { maximumFractionDigits: 3 }) : value || '未填写';
 }
 
 function snapshotLine(line, quotaRelations = line.quotaRelations || [], costLine = line) {
@@ -255,6 +256,7 @@ function snapshotLine(line, quotaRelations = line.quotaRelations || [], costLine
   copy.structureGroup = copy.structureGroup || groupForLine(copy);
   copy.quotaRelations = cloneValue(quotaRelations);
   copy.id = line.id || uid();
+  copy.versionOriginLineId = line.versionOriginLineId || line.id || copy.id;
   if (costLine) {
     for (const field of COST_LINE_FIELDS) {
       if (Object.hasOwn(costLine, field)) copy[field] = cloneValue(costLine[field]);
@@ -265,39 +267,57 @@ function snapshotLine(line, quotaRelations = line.quotaRelations || [], costLine
 }
 
 function matchLegacyCostLines(versionLines, currentLines) {
-  const versionById = indexIdentities(versionLines, line => line.id);
-  const currentById = indexIdentities(currentLines, line => line.id);
-  const versionByIdentity = indexIdentities(versionLines, legacyLineIdentity);
-  const currentByIdentity = indexIdentities(currentLines, legacyLineIdentity);
-  const matches = new Map();
-  for (const line of versionLines) {
-    const unit = costUnitIdentity(line.unit);
-    if (!unit) continue;
-    const originals = line.id && currentById.get(line.id);
-    if (originals) {
-      if (originals.length === 1 && versionById.get(line.id).length === 1 && unit === costUnitIdentity(originals[0].unit)) {
-        matches.set(line, originals[0]);
-      }
-      continue;
+  const { pairs } = matchVersionLines(versionLines, currentLines);
+  return new Map([...pairs].filter(([versionLine, currentLine]) => {
+    const identity = costLineIdentity(versionLine);
+    return identity && identity === costLineIdentity(currentLine);
+  }));
+}
+
+function matchVersionLines(leftLines, rightLines) {
+  const unmatchedLeft = new Set(leftLines);
+  const unmatchedRight = new Set(rightLines);
+  const pairs = new Map();
+  const matchUnique = (identity, accept = () => true) => {
+    const leftIndex = indexIdentities(unmatchedLeft, identity);
+    const rightIndex = indexIdentities(unmatchedRight, identity);
+    for (const [key, left] of leftIndex) {
+      const right = rightIndex.get(key);
+      if (!key || left.length !== 1 || right?.length !== 1 || !accept(left[0], right[0])) continue;
+      pairs.set(left[0], right[0]);
+      unmatchedLeft.delete(left[0]);
+      unmatchedRight.delete(right[0]);
     }
-    const identity = legacyLineIdentity(line);
-    if (!identity || versionByIdentity.get(identity).length !== 1) continue;
-    const candidates = currentByIdentity.get(identity);
-    // An existing ID takes precedence even if its unit has since changed.
-    if (candidates?.length === 1 && !versionById.has(candidates[0].id)) matches.set(line, candidates[0]);
-  }
-  return matches;
+  };
+  matchUnique(line => line.id);
+  matchUnique(line => line.versionOriginLineId || line.id);
+  matchUnique(legacyLineIdentity, (left, right) => !left.versionOriginLineId || !right.versionOriginLineId);
+  return { pairs, unmatchedLeft, unmatchedRight };
 }
 
 function legacyLineIdentity(line) {
-  const text = value => String(value ?? '').trim();
-  const code = text(line.code);
-  const name = text(line.name);
+  const identity = costLineIdentity(line);
+  if (!identity || !lineText(line.code)) return '';
+  const sectionPath = Array.isArray(line.sourceSectionPath) ? line.sourceSectionPath.map(lineText) : [];
+  return JSON.stringify([identity, lineText(line.sourceSheetName), lineText(line.sourceUnitName),
+    lineText(line.sourceSectionCode), lineText(line.sourceSectionName), sectionPath]);
+}
+
+function costLineIdentity(line) {
   const unit = costUnitIdentity(line.unit);
-  if (!code || !name || !unit) return '';
-  const sectionPath = Array.isArray(line.sourceSectionPath) ? line.sourceSectionPath.map(text) : [];
-  return JSON.stringify([code, name, text(line.feature), unit, text(line.lineType), text(line.sourceSheetName),
-    text(line.sourceUnitName), text(line.sourceSectionCode), text(line.sourceSectionName), sectionPath]);
+  if (!lineText(line.name) || !unit) return '';
+  return JSON.stringify([lineText(line.code), lineText(line.name), lineText(line.feature), unit, lineText(line.lineType),
+    lineText(line.quotaItemId), lineText(line.resourceItemId)]);
+}
+
+function lineText(value) {
+  return String(value ?? '').trim();
+}
+
+function lineScope(line) {
+  const path = Array.isArray(line.sourceSectionPath) ? line.sourceSectionPath.map(lineText).filter(Boolean) : [];
+  const section = path.length ? path : [[line.sourceSectionCode, line.sourceSectionName].map(lineText).filter(Boolean).join(' ')];
+  return [...new Set([lineText(line.sourceUnitName), ...section].filter(Boolean))].join(' / ');
 }
 
 function costUnitIdentity(unit) {
@@ -313,26 +333,20 @@ function cloneValue(value) {
     : JSON.parse(JSON.stringify(value));
 }
 
-function mapByLineKey(lines) {
-  const map = new Map();
-  lines.forEach((line, index) => {
-    let key = lineKey(line);
-    if (!key.replace(/\|/g, '')) key = `line-${index}`;
-    while (map.has(key)) key += `#${index}`;
-    map.set(key, line);
-  });
-  return map;
-}
-
 function diffLine(left, right) {
   const checks = [
+    ['code', '清单编码', line => lineText(line.code)],
+    ['name', '清单名称', line => lineText(line.name)],
+    ['feature', '项目特征', line => lineText(line.feature)],
+    ['unit', '计量单位', line => lineText(line.unit)],
+    ['scope', '单位工程 / 分部', lineScope],
     ['qty', '工程量'],
     ['unitPrice', '综合单价'],
     ['factor', '系数'],
-    ['amount', '合价'],
+    ['amount', '合价', storedLineAmount],
   ];
-  const value = (line, field) => field === 'amount' ? storedLineAmount(line) : Number(line[field] || 0);
-  return checks.map(([field, label]) => ({ field, label, before: value(left, field), after: value(right, field) }))
+  return checks.map(([field, label, read = line => Number(line[field] || 0)]) =>
+    ({ field, label, before: read(left), after: read(right) }))
     .filter(change => change.before !== change.after);
 }
 
@@ -365,10 +379,6 @@ function groupLabel(id) {
     pipe: '管网管道',
     other: '其他',
   }[id] || id || '未分类';
-}
-
-function formatMoney(value) {
-  return `¥${Number(value || 0).toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`;
 }
 
 function snapshotQuoteProject(project) {
