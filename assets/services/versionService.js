@@ -1,5 +1,5 @@
 // 报价版本服务：当前清单的不可变快照、恢复与对比
-import { versionRepo } from '../data/repository.js?v=6.15';
+import { projectRepo, versionRepo } from '../data/repository.js?v=6.15';
 import { lineMissingPrice, parseQuotaUnit, unitKey } from '../utils/quotaPricing.js?v=6.15';
 import { calculateCostAmount, hasCostPrice, normalizeCostSettings } from './costEstimationService.js?v=6.15';
 import { indexIdentities } from './importIdentity.js?v=6.15';
@@ -167,7 +167,8 @@ export const versionService = {
     ]);
     if (!left || !right) throw new Error('请选择两个有效版本');
     if (left.projectId !== right.projectId) throw new Error('请选择同一项目的报价版本');
-    const currency = normalizeCurrency(left.currency || right.currency);
+    const savedCurrency = left.currency || right.currency;
+    const currency = normalizeCurrency(savedCurrency || (await projectRepo.findById(left.projectId))?.currency);
     if (normalizeCurrency(right.currency, currency) !== currency) throw new Error('报价版本币种不同，无法计算价差');
     const { pairs, unmatchedLeft, unmatchedRight } = matchVersionLines(left.lines || [], right.lines || []);
     const modified = [];

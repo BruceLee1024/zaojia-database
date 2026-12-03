@@ -1610,8 +1610,11 @@ async function manageVersions(projectId) {
     const left = document.getElementById('ver_left').value;
     const right = document.getElementById('ver_right').value;
     if (!left || !right || left === right) { toast('请选择两个不同版本', 'error'); return; }
-    const diff = await versionService.compare(left, right);
-    showVersionDiff(diff, projectId);
+    try {
+      showVersionDiff(await versionService.compare(left, right), projectId);
+    } catch (error) {
+      toast(error.message || '无法对比报价版本', 'error');
+    }
   };
   document.querySelectorAll('[data-view-ver]').forEach(btn => btn.onclick = async () => {
     const version = await versionService.get(btn.dataset.viewVer);
@@ -1627,7 +1630,7 @@ async function manageVersions(projectId) {
     if (!version) return;
     const costDetails = hasCostSnapshot(version)
       ? '成本覆价、复核状态和取费参数将按该版本恢复。'
-      : '此旧版本没有成本快照。仅沿用行身份可确认且单位一致的成本信息，取费继续使用当前参数。其余成本可从恢复前备份找回。';
+      : '此旧版本没有成本快照。清单身份、内容和计量单位均可确认时沿用成本，取费沿用当前参数。其余成本可在恢复前备份中查看。';
     if (!confirm(`恢复「${version.name}」将替换当前项目清单，有工作稿数据时会先创建备份。\n\n${costDetails}\n\n确定恢复？`)) return;
     btn.disabled = true;
     try {
