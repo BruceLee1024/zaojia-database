@@ -2,6 +2,7 @@
 // 兼容两种表头:
 //   A) 定额库：清单名称/项目特征/工作内容/工程量计算规则/单位/综合单价/综合单价组成
 //   B] 工程量清单：序号/项目编码/项目名称/项目特征/计量单位/工程数量/综合单价/合价
+import { normalizeCurrency } from '../utils/currency.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { quotaPrice, quotaStatus } from '../utils/quotaPricing.js?v=6.15';
 import { calculateAmount, storedLineAmount } from '../utils/costing.js?v=6.15';
@@ -434,47 +435,94 @@ export function rowToBoqLibraryItem(row) {
   };
 }
 
-/** 导出 Excel 报价单 */
-export async function exportBOQExcel(project, boq) {
+const QUOTE_SOURCE_HEADERS = ['币种', '单位工程', '原始资料', '原始工作表', '原表行', '导入批次', '计价依据'];
+
+/** 导出当前工作稿或指定版本。已保存的报价使用该版本的清单和计价资料。 */
+export async function exportBOQExcel(project, boq = [], { version = null, quotaRelations = [] } = {}) {
   const XLSX = await ensureXlsx();
-  const total = boq.reduce((s, b) => s + storedLineAmount(b), 0);
-  const aoa = [
-    [`项目名称：${project.name}      类型：${project.type || ''}      规模：${project.scale || ''}`],
-    [`日处理量：${project.dailyCapacity || ''} 万m³/d      面积：${project.area || ''} ㎡      导出时间：${new Date().toLocaleString('zh-CN')}`],
-    [],
-    HEADER_BOQ,
-  ];
-  let activeSectionKey = '';
-  let activeSectionTotal = 0;
-  let sequence = 0;
-  const flushSectionSubtotal = () => {
-    if (!activeSectionKey) return;
-    aoa.push(['', '', '分部小计', '', '', '', '', activeSectionTotal]);
-    activeSectionTotal = 0;
-  };
-  boq.forEach(b => {
-    const sectionKey = [b.sourceUnitName, b.sourceSectionCode, b.sourceSectionName].filter(Boolean).join('|');
-    if (sectionKey !== activeSectionKey) {
-      flushSectionSubtotal();
-      activeSectionKey = sectionKey;
-      if (sectionKey) aoa.push(['', b.sourceSectionCode || '', b.sourceSectionName || b.sourceUnitName || '', '', '', '', '', '']);
-    }
-    sequence += 1;
-    aoa.push([
-      sequence, b.code || '', b.name, b.feature || '', b.unit || '',
-      Number(b.qty || 0), Number(b.unitPrice || 0), storedLineAmount(b),
-    ]);
-    if (sectionKey) activeSectionTotal += storedLineAmount(b);
+  const context = version?.projectSnapshot || project;
+  const currency = normalizeCurrency(version?.currency || project.currency);
+  const lines = version ? version.lines || [] : boq;
+  const versionLabel = version ? version.name || '未命名版本' : '当前工作稿';
+  const exportedAt = new Date();
+  const linksByLine = new Map();
+  quotaRelations.forEach(link => {
+    const links = linksByLine.get(link.projectBoqLineId) || [];
+    links.push(link);
+    linksByLine.set(link.projectBoqLineId, links);
   });
-  flushSectionSubtotal();
-  aoa.push([]);
-  aoa.push(['', '', '', '', '', '合计', '', total]);
+  const groups = new Map();
+  lines.forEach(line => {
+    const section = [line.sourceUnitName || '', line.sourceSectionCode || '', line.sourceSectionName || ''];
+    const key = JSON.stringify(section);
+    const group = groups.get(key) || { section, lines: [], total: 0 };
+    group.lines.push(line);
+    group.total += storedLineAmount(line);
+    groups.set(key, group);
+  });
+  const total = lines.reduce((sum, line) => sum + storedLineAmount(line), 0);
+  const aoa = [
+    [`项目名称：${context.name || '未填写'}`],
+    [`报价版本：${versionLabel}    币种：${currency}`],
+    [],
+    [...HEADER_BOQ, ...QUOTE_SOURCE_HEADERS],
+  ];
+  let sequence = 0;
+  groups.forEach(({ section: [unit, code, section], lines, total }) => {
+    const label = [unit, section].filter(Boolean).join(' / ');
+    if (label || code) aoa.push(['', code, label || '分部', '', '', '', '', '']);
+    lines.forEach(line => {
+      const lineNumber = line.sourceRowNumbers?.length
+        ? line.sourceRowNumbers.join('、') : line.sourceRowNumber || '未记录';
+      const links = version ? line.quotaRelations || [] : linksByLine.get(line.id) || [];
+      aoa.push([
+        ++sequence, line.code || '', line.name, line.feature || '', line.unit || '',
+        Number(line.qty || 0), Number(line.unitPrice || 0), storedLineAmount(line),
+        currency, unit, line.sourceName || line.sourceDocumentTitle || '未记录', line.sourceSheetName || '未记录',
+        String(lineNumber), line.batchId || '', quoteLineBasis(line, links),
+      ]);
+    });
+    if (label || code) aoa.push(['', '', '分部小计', '', '', '', '', total]);
+  });
+  aoa.push([], ['', '', '', '', '', '合计', '', total]);
+
+  const metadata = [
+    ['项目信息', '记录值'],
+    ['项目名称', context.name || ''], ['项目编号', context.code || ''], ['项目类型', context.type || ''],
+    ['规模', context.scale || ''], ['建筑面积（㎡）', context.area || ''], ['设计日处理量（万m³/d）', context.dailyCapacity || ''],
+    ['计价地区', [context.pricingRegion?.province, context.pricingRegion?.city, context.pricingRegion?.district].filter(Boolean).join(' / ') || context.region || ''],
+    ['计价日期', context.pricingDate || ''], ['价格年份', context.priceYear || ''], ['计价阶段', context.stage || ''],
+    ['报价版本', versionLabel], ['版本编号', version?.id || ''], ['版本保存时间', version?.createdAt || ''],
+    ['报价币种', currency], ['报价合计', total], ['导出时间', exportedAt.toISOString()],
+  ];
+  if (version && !version.projectSnapshot) metadata.push(['项目资料', '旧版本使用当前项目资料']);
+  if (version && !version.currency) metadata.push(['币种依据', '旧版本使用当前项目本位币']);
 
   const ws = XLSX.utils.aoa_to_sheet(aoa);
-  ws['!cols'] = [{ wch: 6 }, { wch: 14 }, { wch: 36 }, { wch: 50 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 14 }];
+  ws['!cols'] = [6, 14, 36, 50, 10, 12, 12, 14, 10, 24, 30, 22, 12, 24, 56].map(wch => ({ wch }));
+  const info = XLSX.utils.aoa_to_sheet(metadata);
+  info['!cols'] = [{ wch: 26 }, { wch: 46 }];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, '工程量清单');
-  XLSX.writeFile(wb, `${project.name}-报价单-${Date.now()}.xlsx`);
+  XLSX.utils.book_append_sheet(wb, info, '报价信息');
+  XLSX.writeFile(wb, `${context.name || '项目'}-${versionLabel}-报价单-${exportedAt.getTime()}.xlsx`);
+}
+
+function quoteLineBasis(line, links) {
+  const basis = [];
+  if (line.amountRule === 'sourceAmount' && line.sourceAmount !== null && line.sourceAmount !== undefined && line.sourceAmount !== '') {
+    basis.push('采用原表合价');
+  }
+  links.forEach(link => {
+    const quota = link.quotaSnapshot;
+    const label = [quota?.code, quota?.name, quota?.edition || quota?.priceVersion, link.quotaItemId].filter(Boolean).join(' · ');
+    if (label) basis.push(`关联定额 ${label}`);
+  });
+  if (line.resourcePriceId) {
+    const resource = [line.resourceSnapshot?.name, line.resourcePriceSnapshot?.priceDate, line.resourcePriceId].filter(Boolean).join(' · ');
+    basis.push(`材料设备价格 ${resource}`);
+  }
+  return basis.join(' / ') || '未记录';
 }
 
 export async function exportCostEstimateExcel(project, lines, summary) {
