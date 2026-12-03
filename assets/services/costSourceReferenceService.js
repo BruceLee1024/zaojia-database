@@ -6,6 +6,7 @@ import { calendarDate, projectPricingBasis, pricingRegionOf, taxStatusLabel } fr
 import { localDateKey } from '../utils/localDate.js?v=6.15';
 import { indicatorService } from './indicatorService.js?v=6.15';
 import { isPriceEffective } from './resourcePriceService.js?v=6.15';
+import { roundMoney } from '../utils/costing.js?v=6.15';
 
 const LINKED_PRICE_SOURCES = ['history', 'enterprise_quota', 'resource'];
 
@@ -30,7 +31,7 @@ function withPriceValidation(reference, line, project, sourceUnit, { scopedRegio
   const basis = projectPricingBasis(project || {});
   const targetRegion = basis.pricingRegion;
   const reasons = [];
-  if (!Number.isFinite(reference.unitPrice)) reasons.push('来源没有可用单价');
+  if (!Number.isFinite(reference.unitPrice) && !unavailable) reasons.push('来源没有可用单价');
   if (!sameUnit(line.unit, sourceUnit)) reasons.push('单位不一致');
   if (unavailable) reasons.push(unavailable);
   if (!basis.currency || !reference.currency) reasons.push('项目或来源币种待核对');
@@ -125,19 +126,33 @@ function resourceReference(line, resource, price, project) {
   const region = pricingRegionOf(typeof price.region === 'object' ? { pricingRegion: price.region } : price);
   const from = price.validFrom || price.priceDate || '';
   const scopeProjectId = price.projectId || '';
-  const unavailable = !resource || resource.status === 'inactive' ? '材料设备不可用于新计价' : price.status === 'withdrawn' ? '价格已撤回' : '';
+  const sourceUnitPrice = optionalNumber(price.unitPrice);
+  const recordedTaxRate = optionalNumber(price.taxRate);
+  // Existing price records also use zero when the source rate was never entered.
+  const taxRate = recordedTaxRate > 0 && recordedTaxRate <= 100 ? recordedTaxRate : null;
+  let unitPrice = sourceUnitPrice;
+  let taxIssue = '';
+  if (price.taxIncluded === true) {
+    unitPrice = taxRate && sourceUnitPrice != null ? roundMoney(sourceUnitPrice / (1 + taxRate / 100)) : null;
+    if (!taxRate) taxIssue = '含税资源价的来源税率待核对';
+  } else if (price.taxIncluded !== false) {
+    unitPrice = null;
+    taxIssue = '来源报价的含税状态待核对';
+  }
+  const availabilityIssue = !resource || resource.status === 'inactive' ? '材料设备不可用于新计价' : price.status === 'withdrawn' ? '价格已撤回' : '';
   return withPriceValidation({
     id: `resource:${price.id}`, source: 'resource', sourceId: price.id, resourceId: price.resourceId,
     label: [resource?.name || '材料设备', resource?.specModel || resource?.specification].filter(Boolean).join(' · '),
     detail: [sourceLabel, basisLabel, price.supplier, price.priceDate || '价格日期待核对', resource?.unit || '无单位',
-      currency || '币种待核对', taxStatusLabel(price.taxIncluded), regionLabel(region) || '适用地区待核对',
+      currency || '币种待核对', taxStatusLabel(price.taxIncluded), taxRate ? `来源税率 ${taxRate}%` : '',
+      regionLabel(region) || '适用地区待核对',
       scopeProjectId ? `限定项目 ${scopeProjectId}` : '',
       `有效期 ${from || '起始日期待核对'} – ${price.validTo || '无截止日期'}`,
     ].filter(Boolean).join(' · '),
-    unitPrice: optionalNumber(price.unitPrice), currency, region, scopeProjectId, priceBasis: price.priceBasis,
+    unitPrice, sourceUnitPrice, taxRate, currency, region, scopeProjectId, priceBasis: price.priceBasis,
     taxIncluded: price.taxIncluded, date: price.priceDate || '',
     validFrom: from, validTo: price.validTo || '', status: price.status, score,
-  }, line, project, resource?.unit, { scopedRegion: true, validity: true, unavailable });
+  }, line, project, resource?.unit, { scopedRegion: true, validity: true, unavailable: availabilityIssue || taxIssue });
 }
 
 export function rankResourceReferences(line = {}, resources = [], prices = [], project) {
@@ -170,6 +185,10 @@ export async function validateCurrentCostReference(line, project, source, refere
   if (!current || current.id !== reference.id) throw new Error('价格依据已变化，请重新选择来源');
   if (!current.canApplyPrice) throw new Error(current.applyIssues.join('；'));
   if (optionalNumber(reference.unitPrice) !== current.unitPrice) throw new Error('来源单价已变化，请重新选择价格');
+  if (source === 'resource' && reference.sourceUnitPrice != null
+    && (optionalNumber(reference.sourceUnitPrice) !== current.sourceUnitPrice || optionalNumber(reference.taxRate) !== current.taxRate)) {
+    throw new Error('来源报价或税率已变化，请重新选择价格');
+  }
   return { ...current, type: source, mode: 'apply' };
 }
 
