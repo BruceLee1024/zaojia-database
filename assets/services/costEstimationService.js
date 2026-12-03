@@ -1,5 +1,5 @@
 import { boqRepo, projectRepo } from '../data/repository.js?v=6.15';
-import { calculateAmount, roundMoney } from '../utils/costing.js?v=6.15';
+import { calculateAmount, roundMoney, storedLineAmount } from '../utils/costing.js?v=6.15';
 import { assertProjectEditableById } from './projectLockService.js?v=6.15';
 
 export const COST_SOURCE_OPTIONS = Object.freeze([
@@ -64,9 +64,9 @@ export function summarizeCostEstimate(lines = [], settings = {}) {
   const missingLines = includedLines.filter(line => !hasCostPrice(line));
   const pendingLines = pricedLines.filter(line => line.costReviewStatus === 'pending');
   const excludedLines = lines.filter(line => line.costIncluded === false);
-  const fullBidTotal = roundMoney(lines.reduce((sum, line) => sum + Number(line.amount || 0), 0));
-  const bidTotal = roundMoney(includedLines.reduce((sum, line) => sum + Number(line.amount || 0), 0));
-  const pricedBidTotal = roundMoney(pricedLines.reduce((sum, line) => sum + Number(line.amount || 0), 0));
+  const fullBidTotal = roundMoney(lines.reduce((sum, line) => sum + storedLineAmount(line), 0));
+  const bidTotal = roundMoney(includedLines.reduce((sum, line) => sum + storedLineAmount(line), 0));
+  const pricedBidTotal = roundMoney(pricedLines.reduce((sum, line) => sum + storedLineAmount(line), 0));
   const directCost = roundMoney(pricedLines.reduce((sum, line) => sum + calculateCostAmount(line), 0));
   const measureCost = roundMoney(directCost * normalizedSettings.measureRate / 100);
   const preTaxCost = roundMoney(
@@ -80,8 +80,8 @@ export function summarizeCostEstimate(lines = [], settings = {}) {
   const totalCost = roundMoney(preTaxCost + taxAmount);
   const expectedProfit = roundMoney(bidTotal - totalCost);
   const profitMargin = bidTotal ? expectedProfit / bidTotal : 0;
-  const missingBidAmount = roundMoney(missingLines.reduce((sum, line) => sum + Math.abs(Number(line.amount || 0)), 0));
-  const pendingBidAmount = roundMoney(pendingLines.reduce((sum, line) => sum + Math.abs(Number(line.amount || 0)), 0));
+  const missingBidAmount = roundMoney(missingLines.reduce((sum, line) => sum + Math.abs(storedLineAmount(line)), 0));
+  const pendingBidAmount = roundMoney(pendingLines.reduce((sum, line) => sum + Math.abs(storedLineAmount(line)), 0));
   const coverage = includedLines.length ? pricedLines.length / includedLines.length : 0;
   const valueCoverage = Math.abs(bidTotal) ? Math.min(1, Math.abs(pricedBidTotal) / Math.abs(bidTotal)) : coverage;
   const targetCost = roundMoney(bidTotal * (1 - normalizedSettings.targetProfitRate / 100));

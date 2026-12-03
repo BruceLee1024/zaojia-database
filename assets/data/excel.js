@@ -7,6 +7,7 @@ import { quotaPrice, quotaStatus } from '../utils/quotaPricing.js?v=6.15';
 import { calculateAmount, storedLineAmount } from '../utils/costing.js?v=6.15';
 import { normalizeImportHeader } from '../services/importMappingService.js?v=6.15&build=20261127r1';
 import { getImportSchema, hasImportNumber, importCurrencyMarkers, normalizeImportNumber, stripImportCurrency } from '../services/importSchemaService.js?v=6.15&build=20261127r1';
+import { calculateCostAmount, COST_SOURCE_OPTIONS, hasCostPrice } from '../services/costEstimationService.js?v=6.15';
 import { quotaImportCurrency } from '../services/importIdentity.js?v=6.15';
 import { BOQ_SNAPSHOT_COLUMN, BOQ_SNAPSHOT_SHEET, packBoqLibrarySnapshots, unpackBoqLibrarySnapshots } from './boqLibraryWorkbook.js?v=6.15';
 import { detectImportRegions } from './importEngine.js?v=6.15&build=20261127r1';
@@ -479,24 +480,24 @@ export async function exportBOQExcel(project, boq) {
 
 export async function exportCostEstimateExcel(project, lines, summary) {
   const XLSX = await ensureXlsx();
-  const sourceLabels = {
-    manual: '手工测算', history: '历史项目', resource: '材料设备价', subcontract: '分包报价',
-    experience: '经验指标', quote_factor: '投标价折算',
-  };
+  const sourceLabels = new Map(COST_SOURCE_OPTIONS.map(({ value, label }) => [value, label]));
   const detail = [[
     '序号', '项目编码', '项目名称', '项目特征', '单位', '工程量', '投标综合单价', '投标合价',
     '内部成本单价', '内部成本合价', '成本/投标比例', '成本来源', '计入测算', '复核状态', '成本依据与风险备注',
   ]];
-  lines.forEach((line, index) => detail.push([
-    index + 1, line.code || '', line.name || '', line.feature || '', line.unit || '', Number(line.qty || 0),
-    Number(line.unitPrice || 0), Number(line.amount || 0),
-    line.costUnitPrice === null || line.costUnitPrice === undefined || line.costUnitPrice === '' ? '' : Number(line.costUnitPrice),
-    line.costUnitPrice === null || line.costUnitPrice === undefined || line.costUnitPrice === '' ? '' : Number(line.costAmount || 0),
-    line.costUnitPrice === null || line.costUnitPrice === undefined || line.costUnitPrice === '' || Number(line.amount || 0) <= 0 ? '' : Number(line.costAmount || 0) / Number(line.amount),
-    sourceLabels[line.costSource] || '', line.costIncluded === false ? '否' : '是',
-    line.costReviewStatus === 'pending' ? '待复核' : (line.costUnitPrice === null || line.costUnitPrice === undefined || line.costUnitPrice === '' ? '未覆价' : '已覆价'),
-    line.costNote || '',
-  ]));
+  lines.forEach((line, index) => {
+    const priced = hasCostPrice(line);
+    const bidAmount = storedLineAmount(line);
+    const costAmount = calculateCostAmount(line);
+    detail.push([
+      index + 1, line.code || '', line.name || '', line.feature || '', line.unit || '', Number(line.qty || 0),
+      Number(line.unitPrice || 0), bidAmount, priced ? Number(line.costUnitPrice) : '', priced ? costAmount : '',
+      priced && bidAmount > 0 ? costAmount / bidAmount : '',
+      sourceLabels.get(line.costSource) || '', line.costIncluded === false ? '否' : '是',
+      line.costReviewStatus === 'pending' ? '待复核' : priced ? '已覆价' : '未覆价',
+      line.costNote || '',
+    ]);
+  });
 
   const settings = summary.settings || {};
   const overview = [

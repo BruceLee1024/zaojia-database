@@ -1,8 +1,9 @@
 import { projectRepo } from '../data/repository.js?v=6.15';
-import { calculateControlPriceDiscount, costEstimationService, COST_SOURCE_OPTIONS, hasCostPrice } from '../services/costEstimationService.js?v=6.15&build=20260814f';
+import { calculateControlPriceDiscount, calculateCostAmount, costEstimationService, COST_SOURCE_OPTIONS, hasCostPrice } from '../services/costEstimationService.js?v=6.15&build=20260814f';
 import { costAiEstimationService } from '../services/costAiEstimationService.js?v=6.15&build=20260814f';
 import { costSourceReferenceService } from '../services/costSourceReferenceService.js?v=6.15&build=20260814f';
 import { exportCostEstimateExcel } from '../data/excel.js?v=6.15';
+import { storedLineAmount } from '../utils/costing.js?v=6.15';
 import { esc, fmtMoney, openModal, closeModal, toast, scopedDom } from '../utils/dom.js?v=6.15';
 
 const state = { tab: 'cost', keyword: '', status: '', source: '', riskOnly: false, sort: 'risk' };
@@ -207,7 +208,7 @@ function tableRow(line, currency, readOnly, riskCostRatio) {
     <td class="px-2 py-3 text-right tabular-nums">${money(line.unitPrice, currency)}</td>
     <td class="px-2 py-3 text-right tabular-nums font-medium">${money(line.amount, currency)}</td>
     <td class="px-2 py-2"><input data-cost-price="${esc(line.id)}" value="${provided ? esc(line.costUnitPrice) : ''}" type="number" step="0.01" ${readOnly || excluded ? 'disabled' : ''} class="h-9 w-full rounded border ${provided ? 'border-slate-300' : 'border-amber-300 bg-amber-50'} px-2 text-right tabular-nums disabled:bg-slate-100" aria-label="${esc(line.name)}内部成本单价" placeholder="待覆价" /></td>
-    <td class="px-2 py-3 text-right tabular-nums font-semibold ${provided ? 'text-slate-900' : 'text-amber-700'}">${provided ? money(line.costAmount, currency) : '待覆价'}</td>
+    <td class="px-2 py-3 text-right tabular-nums font-semibold ${provided ? 'text-slate-900' : 'text-amber-700'}">${provided ? money(calculateCostAmount(line), currency) : '待覆价'}</td>
     <td class="px-2 py-3 text-right">${ratioBadge(ratio, riskCostRatio)}</td>
     <td class="px-2 py-2"><select data-cost-source="${esc(line.id)}" ${readOnly || excluded ? 'disabled' : ''} class="h-9 w-full rounded border border-slate-300 bg-white px-2 text-xs disabled:bg-slate-100"><option value="">选择来源</option>${COST_SOURCE_OPTIONS.map(option => `<option value="${option.value}" ${line.costSource === option.value ? 'selected' : ''}>${option.label}</option>`).join('')}</select>${costSourceReferenceControl(line, readOnly || excluded)}</td>
     <td class="px-2 py-2"><input data-cost-note="${esc(line.id)}" value="${esc(line.costNote || '')}" ${readOnly || excluded ? 'disabled' : ''} class="h-9 w-full rounded border border-slate-300 px-2 text-xs disabled:bg-slate-100" placeholder="价格依据、日期、供应商或风险" aria-label="${esc(line.name)}成本依据与风险备注" /></td>
@@ -222,7 +223,7 @@ function mobileCostCard(line, currency, readOnly, riskCostRatio) {
     <div class="flex items-start gap-3"><label class="pt-1"><input data-cost-included="${esc(line.id)}" type="checkbox" ${excluded ? '' : 'checked'} ${readOnly ? 'disabled' : ''} /><span class="sr-only">计入测算</span></label><div class="min-w-0 flex-1"><div class="font-medium text-slate-900">${esc(line.name)}</div><div class="mt-1 text-xs text-slate-500">${esc(line.code || '未编码')} · ${number(line.qty)} ${esc(line.unit || '')}</div></div><div class="text-right"><div class="text-xs text-slate-400">投标合价</div><div class="mt-1 font-medium tabular-nums">${money(line.amount, currency)}</div></div></div>
     <div class="mt-3 grid grid-cols-2 gap-2"><label class="text-xs text-slate-500">内部成本单价<input data-cost-price="${esc(line.id)}" value="${provided ? esc(line.costUnitPrice) : ''}" type="number" step="0.01" ${readOnly || excluded ? 'disabled' : ''} class="mt-1 h-10 w-full rounded border border-slate-300 px-2 text-right" placeholder="待覆价" /></label><div><label class="text-xs text-slate-500">成本来源<select data-cost-source="${esc(line.id)}" ${readOnly || excluded ? 'disabled' : ''} class="mt-1 h-10 w-full rounded border border-slate-300 bg-white px-2"><option value="">选择来源</option>${COST_SOURCE_OPTIONS.map(option => `<option value="${option.value}" ${line.costSource === option.value ? 'selected' : ''}>${option.label}</option>`).join('')}</select></label>${costSourceReferenceControl(line, readOnly || excluded)}</div></div>
     <label class="mt-2 block text-xs text-slate-500">依据与风险备注<input data-cost-note="${esc(line.id)}" value="${esc(line.costNote || '')}" ${readOnly || excluded ? 'disabled' : ''} class="mt-1 h-10 w-full rounded border border-slate-300 px-2" placeholder="价格依据、日期、供应商或风险" /></label>
-    <div class="mt-3 flex items-center justify-between gap-2 border-t border-slate-100 pt-2 text-xs"><span class="text-slate-500">成本合价</span><div class="flex items-center gap-2">${ratioBadge(ratio, riskCostRatio)}<strong class="text-sm tabular-nums ${provided ? 'text-slate-900' : 'text-amber-700'}">${provided ? money(line.costAmount, currency) : '待覆价'}</strong></div></div>
+    <div class="mt-3 flex items-center justify-between gap-2 border-t border-slate-100 pt-2 text-xs"><span class="text-slate-500">成本合价</span><div class="flex items-center gap-2">${ratioBadge(ratio, riskCostRatio)}<strong class="text-sm tabular-nums ${provided ? 'text-slate-900' : 'text-amber-700'}">${provided ? money(calculateCostAmount(line), currency) : '待覆价'}</strong></div></div>
   </article>`;
 }
 
@@ -428,11 +429,8 @@ function decisionPanel(summary, currency) {
 }
 
 function costBidRatio(line) {
-  if (!hasCostPrice(line) || Number(line.amount || 0) <= 0) return null;
-  const costAmount = line.costAmount === null || line.costAmount === undefined
-    ? Number(line.qty || 0) * Number(line.factor || 1) * Number(line.costUnitPrice || 0)
-    : Number(line.costAmount || 0);
-  return costAmount / Number(line.amount);
+  const bidAmount = storedLineAmount(line);
+  return hasCostPrice(line) && bidAmount > 0 ? calculateCostAmount(line) / bidAmount : null;
 }
 
 function ratioBadge(ratio, riskCostRatio = 90) {
