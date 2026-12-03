@@ -12,7 +12,7 @@ import { analyzeImport, commitImport, planImport, recoverImportBatch, reviewReso
 
 import { dataCandidateRepo, dataFactRepo, dataQualityReportRepo, dataJobRepo, projectBoqQuotaRelationRepo, versionRepo, dbGetAll, dbSetAll } from '../assets/data/repository.js?v=6.15';
 import { dataEngineService } from '../assets/services/dataEngineService.js?v=6.15';
-import { versionService } from '../assets/services/versionService.js?v=6.15';
+import { exportVersionDiffText, versionService } from '../assets/services/versionService.js?v=6.15';
 import { listImportBatches } from '../assets/data/importRepository.js?v=6.15';
 import { setDataProfile } from '../assets/data/storage.js?v=6.15';
 import { createLegacyJsonBackup, createZipBackup, restoreLegacyJsonBackup, restoreZipBackup } from '../assets/services/backupService.js?v=6.15';
@@ -961,6 +961,63 @@ async function costVersionBackupRetainsFeesWithNoCurrentRows() {
   assert.equal(recovered.summary.totalCost, 39.55);
 }
 
+async function quoteDiffKeepsLineIdentityAcrossOrderingAndRestore() {
+  const projectId = 'diff-usd';
+  const baseLine = { projectId, quotaItemId: 'shared', code: '001', name: '管道', unit: 'm', factor: 1 };
+  const a = { ...baseLine, id: 'a', sourceUnitName: '泵房', sourceSectionName: '进水管', qty: 2, unitPrice: 10, amount: 20 };
+  const b = { ...baseLine, id: 'b', sourceUnitName: '出水井', sourceSectionName: '出水管', qty: 3, unitPrice: 30, amount: 90 };
+  await projectRepo.upsert({ id: projectId, name: '美元项目', currency: 'USD' });
+  await boqRepo.replaceAll([a, b]);
+  const original = await versionService.createFromCurrent(projectId);
+  await boqRepo.replaceAll([b, a]);
+  const reordered = await versionService.createFromCurrent(projectId);
+  const same = await versionService.compare(original.id, reordered.id);
+  assert.deepEqual([same.added, same.removed, same.modified], [[], [], []]);
+
+  await boqRepo.replaceAll([{ ...b, feature: 'DN150', unitPrice: 33, amount: 99 }]);
+  const revised = await versionService.createFromCurrent(projectId);
+  const diff = await versionService.compare(original.id, revised.id);
+  assert.deepEqual(diff.removed.map(line => line.id), ['a']);
+  assert.deepEqual(diff.modified.map(item => [item.right.id, item.changes.map(change => change.field)]),
+    [['b', ['feature', 'unitPrice', 'amount']]]);
+  const report = exportVersionDiffText(diff);
+  assert.match(report, /USD/);
+  assert.match(report, /泵房 \/ 进水管｜管道/);
+  assert.match(report, /综合单价 \$ 30\.00 -> \$ 33\.00/);
+  assert.doesNotMatch(report, /¥/);
+
+  await versionService.restore(original.id);
+  const restored = await versionService.createFromCurrent(projectId);
+  assert.notDeepEqual(restored.lines.map(line => line.id), original.lines.map(line => line.id));
+  assert.equal((await versionService.compare(original.id, restored.id)).added.length, 0);
+  await boqService.duplicateLine(restored.lines[1].id);
+  const withCopy = await versionService.createFromCurrent(projectId);
+  const copied = await versionService.compare(original.id, withCopy.id);
+  assert.deepEqual([copied.added.length, copied.removed.length, copied.modified.length], [1, 0, 0]);
+}
+
+async function legacyCostRestoreRejectsReplacementsAndRecognizesBlankCodes() {
+  const projectId = 'legacy-original-items';
+  const original = { id: 'skirting', projectId, name: 'PVC 踢脚线', unit: 'm', qty: 10, unitPrice: 30 };
+  const uncoded = { id: 'uncoded', projectId, name: '预留套管', unit: '个', qty: 2, unitPrice: 100 };
+  await projectRepo.upsert({ id: projectId, name: '历史报价' });
+  await versionRepo.upsert({ id: 'legacy-items', name: '旧格式', projectId, lines: [original, uncoded] });
+  await boqRepo.replaceAll([
+    { ...original, name: '不锈钢踢脚线', costUnitPrice: 65, costReviewStatus: 'reviewed' },
+    { ...uncoded, costUnitPrice: 80, costReviewStatus: 'reviewed' },
+  ]);
+  const { backup } = await versionService.restore('legacy-items');
+  const first = await boqRepo.byProject(projectId);
+  assert.equal(hasCostPrice(first[0]), false);
+  assert.equal(backup.lines[0].costUnitPrice, 65);
+  assert.equal(first[1].costUnitPrice, 80);
+  await versionService.restore('legacy-items');
+  const second = await boqRepo.byProject(projectId);
+  assert.notEqual(second[1].id, first[1].id);
+  assert.equal(second[1].costUnitPrice, 80);
+  assert.equal(second[1].costReviewStatus, 'reviewed');
+}
+
 async function interruptedVersionRestoreKeepsWorkingDraft() {
   await projectRepo.upsert({ id:'p', name:'检测工程' });
   await quotaRepo.upsert({ id:'q', name:'整项检测', unit:'项', priceTotal:100 });
@@ -1056,6 +1113,7 @@ const regressionCases = {
   quotaExcelAndPriceTrace, quotaReplacementsAndLineReferences, quotaUnitAndCurrencyAcrossEntryPoints, bundleVariantsAndPriceOnlySync,
   bundleKeepsExplicitTotalWithoutParentQuantity, standardBoqExcelPreservesEverySnapshot, interruptedVersionRestoreKeepsWorkingDraft, resourceCopiesAndBackups,
   costVersionsRestoreHistoricalInputsAndRecoverWorkingDraft, legacyVersionsOnlyCarryConfirmedLineCosts, costVersionBackupRetainsFeesWithNoCurrentRows,
+  quoteDiffKeepsLineIdentityAcrossOrderingAndRestore, legacyCostRestoreRejectsReplacementsAndRecognizesBlankCodes,
   amountLineageAndVersions, quotaIdentitiesAndImpact, quotaEditionsAndRegions, strictImportedPricesAndCurrency, durableQuotaImportChoices,
   concurrentQuotaEdits, concurrentStandardBoqEdits, receiptsAndRecovery, rollbackAndUncertainty,
   ambiguousBundleKeepsExistingRelations, resourceTransactionFailure,
