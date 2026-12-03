@@ -13,6 +13,7 @@ import { uid } from '../utils/dom.js?v=6.15';
 import { finiteAmount, storedLineAmount } from '../utils/costing.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { indicatorService } from './indicatorService.js?v=6.15';
+import { projectPricingBasis } from '../utils/pricingBasis.js?v=6.15';
 
 const FORMAL_SOURCES = new Set(['archived_project', 'version']);
 const PIPELINE_STAGES = ['采集', '标准化', '质量检查', '沉淀入库', '指标重建'];
@@ -72,7 +73,12 @@ export const dataEngineService = {
     const snapshotVersion = snapshot || (versionId ? await versionRepo.findById(versionId) : null);
     const lines = snapshotVersion?.lines || liveLines;
     const job = await createJob('ingest_archived_project', { projectId, sourceType: 'archived_project', sourceId: projectId, stages: stageLog(['采集']) });
-    const projectSnapshot = { ...project, lines };
+    const projectSnapshot = {
+      ...project,
+      lines,
+      totalCost: snapshotVersion?.totalCost ?? project.totalCost,
+      pricingBasis: snapshotVersion?.pricingBasis ?? projectPricingBasis(project),
+    };
     const facts = [
       makeProjectFact(projectSnapshot, { sourceType: 'archived_project', sourceId: projectId, projectId, versionId, jobId: job.id }),
       ...lines.map(line => makeLineFact(line, { sourceType: 'archived_project', sourceId: projectId, projectId, versionId, jobId: job.id })),
@@ -257,6 +263,7 @@ function makeProjectFact(source, meta) {
     payload: {
       name: source.name || '',
       totalCost,
+      pricingBasis: source.pricingBasis || (meta.sourceType === 'version' ? { currency: source.currency } : projectPricingBasis(source)),
       lineCount: lines.length || source.lineCount || 0,
       missingPriceCount: lines.length ? lines.filter(lineMissingPrice).length : source.missingPriceCount || 0,
     },

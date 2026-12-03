@@ -7,8 +7,9 @@ import { lineMissingPrice } from '../utils/quotaPricing.js?v=6.15';
 import { openReview } from './experience.js?v=6.15';
 import { archiveEligibility, archiveBlockerText } from '../services/projectWorkflow.js?v=6.15';
 import { suggestProjectInfo } from '../services/aiAssistService.js?v=6.15';
-import { CURRENCY_OPTIONS, currencyLabel, normalizeCurrency } from '../utils/currency.js?v=6.15';
+import { CURRENCY_OPTIONS, currencyLabel } from '../utils/currency.js?v=6.15';
 import { BUILTIN_SPECIALTIES } from '../utils/specialty.js?v=6.15';
+import { projectPricingBasis, taxStatusLabel } from '../utils/pricingBasis.js?v=6.15';
 
 const TYPES = [
   '水厂', '污水处理厂', '再生水厂', '工业废水', '泵站', '管网', '调蓄池', '水池', '污泥处理',
@@ -158,7 +159,7 @@ export async function render(workspace = document.getElementById('workspace')) {
     if (b.dataset.riskStatus) params.riskStatus = b.dataset.riskStatus;
     window.__app.go('boq', params);
   });
-  document.querySelectorAll('[data-indicators]').forEach(b => b.onclick = () => window.__app.go('indicators'));
+  document.querySelectorAll('[data-indicators]').forEach(b => b.onclick = () => window.__app.go('indicators', { tab: 'indicators', benchmarkProjectId: b.dataset.indicators }));
   document.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
     if (!confirm('删除项目会同时删除该项目下所有清单，确定？')) return;
     await projectService.remove(b.dataset.del);
@@ -177,8 +178,9 @@ function buildProjectStatus(project, allBoq, allVersions) {
   const missing = lines.filter(lineMissingPrice).length;
   const priced = lines.length - missing;
   const completion = lines.length ? Math.round(priced / lines.length * 100) : 0;
-  const unitCost = project.area ? Number(project.totalCost || 0) / Number(project.area) : 0;
-  const waterCost = project.dailyCapacity ? Number(project.totalCost || 0) / (Number(project.dailyCapacity) * 10000) : 0;
+  const basis = projectPricingBasis(project);
+  const unitCost = basis.areaScopeConfirmed ? Number(project.totalCost || 0) / basis.area : null;
+  const waterCost = basis.capacityScopeConfirmed ? Number(project.totalCost || 0) / (basis.dailyCapacity * 10000) : null;
   const next = projectNextAction(project, { lines, versions, missing });
   const eligibility = archiveEligibility(project, lines, versions);
   return {
@@ -277,6 +279,7 @@ function summaryTile(label, value, unit, cls = '') {
 
 function projectCard(summary) {
   const { project: p, lineCount, missing, versionCount, completion, unitCost, waterCost, next, eligibility } = summary;
+  const basis = projectPricingBasis(p);
   const waterSpecific = isWaterProjectType(p.type) || Boolean(p.dailyCapacity);
   const archiveBlocked = p.status !== 'archived' && !eligibility.allowed;
   const blocker = eligibility.blockers[0] || null;
@@ -296,7 +299,7 @@ function projectCard(summary) {
       <div class="mt-4 flex items-end justify-between gap-3">
         <div>
           <div class="text-xs text-slate-500">项目总造价</div>
-          <div class="mt-1 text-2xl font-semibold tabular-nums text-teal-700">${fmtMoney(p.totalCost || 0, p.currency)}</div>
+          <div class="mt-1 text-2xl font-semibold tabular-nums text-teal-700">${basis.currency ? fmtMoney(p.totalCost || 0, basis.currency) : `${fmt(p.totalCost || 0)}（币种待核对）`}</div>
         </div>
         <div class="text-right text-xs leading-5 text-slate-500">
           <div>${lineCount} 条清单 · ${versionCount} 个版本</div>
@@ -308,11 +311,11 @@ function projectCard(summary) {
     <div class="p-4 flex-1 bg-slate-50/40">
       <div class="grid grid-cols-2 gap-2 text-sm">
         ${waterSpecific ? miniMetric('日处理量', p.dailyCapacity ? `${esc(p.dailyCapacity)} 万m³/d` : '-') : miniMetric('项目类型', p.type || '未分类')}
-        ${miniMetric('建筑面积', p.area ? `${esc(p.area)} ㎡` : '-')}
-        ${miniMetric('单方造价', p.area ? `${fmtMoney(unitCost, p.currency)}/㎡` : '-')}
-        ${waterSpecific ? miniMetric('单水造价', p.dailyCapacity ? `${fmtMoney(waterCost, p.currency)}/(m³·d)` : '-') : miniMetric('价格年份', p.priceYear || '-')}
+        ${miniMetric('建筑面积', basis.area ? `${esc(basis.area)} ㎡` : '-')}
+        ${miniMetric('单方造价', unitCost != null && basis.currency ? `${fmtMoney(unitCost, basis.currency)}/㎡` : basis.area ? '待核对' : '-')}
+        ${waterSpecific ? miniMetric('单水造价', waterCost != null && basis.currency ? `${fmtMoney(waterCost, basis.currency)}/(m³·d)` : basis.dailyCapacity ? '待核对' : '-') : miniMetric('含税状态', taxStatusLabel(basis.taxIncluded) || '待核对')}
         ${miniMetric('项目阶段', p.stage || '-')}
-        ${miniMetric('价格年份', p.priceYear || '-')}
+        ${miniMetric('计价期', basis.pricingDate || basis.priceYear || '-')}
       </div>
       <div class="mt-4">
         <div class="mb-1 flex items-center justify-between text-xs">
@@ -366,9 +369,10 @@ function statusBadge(s) {
 }
 
 function editForm(p, { returnToImporter = false } = {}) {
+  const basis = projectPricingBasis(p);
   const isCustomType = Boolean(p.type && !TYPES.includes(p.type));
   const selectedType = isCustomType ? '__custom__' : (p.type || '');
-  const showWaterMetrics = isWaterProjectType(p.type);
+  const showWaterMetrics = isWaterProjectType(p.type) || basis.dailyCapacity > 0;
   openModal((p.name ? '编辑' : '新建') + ' 项目', `
     <div class="space-y-4 text-sm text-slate-700">
       <datalist id="projectSpecialties">${BUILTIN_SPECIALTIES.map(value => `<option value="${esc(value)}"></option>`).join('')}</datalist>
@@ -416,10 +420,10 @@ function editForm(p, { returnToImporter = false } = {}) {
             <input id="pf_daily" type="number" step="0.01" class="mt-1 h-9 w-full rounded border border-slate-300 bg-white px-2 text-sm text-right tabular-nums" value="${esc(p.dailyCapacity || '')}" />
           </label>
           <label class="block text-xs font-medium text-slate-500">建筑面积（㎡）
-            <input id="pf_area" type="number" step="0.01" class="mt-1 h-9 w-full rounded border border-slate-300 bg-white px-2 text-sm text-right tabular-nums" value="${esc(p.area || '')}" />
+            <input id="pf_area" type="number" step="0.01" class="mt-1 h-9 w-full rounded border border-slate-300 bg-white px-2 text-sm text-right tabular-nums" value="${esc(p.area ?? p.buildingArea ?? '')}" />
           </label>
           <label class="block text-xs font-medium text-slate-500">当前总造价
-            <input readonly tabindex="-1" class="mt-1 h-9 w-full rounded border border-slate-300 bg-slate-50 px-2 text-sm text-right font-medium tabular-nums text-slate-700" value="${fmtMoney(p.totalCost || 0, p.currency)}" />
+            <input readonly tabindex="-1" class="mt-1 h-9 w-full rounded border border-slate-300 bg-slate-50 px-2 text-sm text-right font-medium tabular-nums text-slate-700" value="${basis.currency ? fmtMoney(p.totalCost || 0, basis.currency) : fmt(p.totalCost || 0)}" />
           </label>
         </div>
       </section>
@@ -459,12 +463,29 @@ function editForm(p, { returnToImporter = false } = {}) {
             <input id="pf_pricing_date" type="date" class="mt-1 h-9 w-full rounded border border-slate-300 bg-white px-2 text-sm" value="${esc(p.pricingDate || '')}" />
           </label>
           <label class="block text-xs font-medium text-slate-500">项目本位币
-            <select id="pf_currency" class="mt-1 h-9 w-full rounded border border-slate-300 bg-white px-2 text-sm">${CURRENCY_OPTIONS.map(currency => `<option value="${currency.code}" ${normalizeCurrency(p.currency) === currency.code ? 'selected' : ''}>${esc(currencyLabel(currency.code))}</option>`).join('')}</select>
+            <select id="pf_currency" class="mt-1 h-9 w-full rounded border border-slate-300 bg-white px-2 text-sm">${p.id && !basis.currency ? '<option value="" selected>币种待核对</option>' : ''}${CURRENCY_OPTIONS.map(currency => `<option value="${currency.code}" ${(basis.currency || (p.id ? '' : 'CNY')) === currency.code ? 'selected' : ''}>${esc(currencyLabel(currency.code))}</option>`).join('')}</select>
             <span class="mt-1 block text-[11px] leading-4 text-slate-400">项目金额不自动换汇；不同币种项目将分开汇总。</span>
           </label>
           <label class="col-span-2 block text-xs font-medium text-slate-500">计价阶段
-            <select id="pf_stage" class="mt-1 h-9 w-full rounded border border-slate-300 bg-white px-2 text-sm">${['概算', '预算', '招标控制价', '投标报价', '结算参考'].map(stage => `<option value="${stage}" ${p.stage === stage ? 'selected' : ''}>${stage}</option>`).join('')}</select>
+            <select id="pf_stage" class="mt-1 h-9 w-full rounded border border-slate-300 bg-white px-2 text-sm"><option value="">待核对</option>${[...new Set(['概算', '预算', '招标控制价', '投标报价', '结算参考', basis.stage].filter(Boolean))].map(stage => `<option value="${esc(stage)}" ${basis.stage === stage ? 'selected' : ''}>${esc(stage)}</option>`).join('')}</select>
           </label>
+          <div class="col-span-2">
+            <label for="pf_tax_included" class="block text-xs font-medium text-slate-500">总造价含税状态</label>
+            <select id="pf_tax_included" name="taxIncluded" class="mt-1 h-9 w-full rounded border border-slate-300 bg-white px-2 text-sm">
+              <option value="">待核对</option>
+              <option value="yes" ${basis.taxIncluded === true ? 'selected' : ''}>含税</option>
+              <option value="no" ${basis.taxIncluded === false ? 'selected' : ''}>未税</option>
+            </select>
+          </div>
+          <div class="col-span-4">
+            <label for="pf_cost_scope" class="block text-xs font-medium text-slate-500">总造价费用范围</label>
+            <input id="pf_cost_scope" name="costScope" value="${esc(basis.costScope)}" placeholder="例如建安工程费、设备购置费、工程总投资" class="mt-1 h-9 w-full rounded border border-slate-300 bg-white px-2 text-sm" />
+          </div>
+          <fieldset class="col-span-4 space-y-2">
+            <legend class="mb-2 text-xs font-medium text-slate-500">规模与费用范围核对</legend>
+            <div class="flex items-center gap-2"><input id="pf_area_scope" name="areaScopeConfirmed" type="checkbox" ${basis.areaScopeConfirmed ? 'checked' : ''}><label for="pf_area_scope">建筑面积与上述费用范围一致</label></div>
+            <div id="pf_capacity_scope_wrap" class="flex items-center gap-2 ${showWaterMetrics ? '' : 'hidden'}"><input id="pf_capacity_scope" name="capacityScopeConfirmed" type="checkbox" ${basis.capacityScopeConfirmed ? 'checked' : ''}><label for="pf_capacity_scope">日处理量与上述费用范围一致</label></div>
+          </fieldset>
         </div>
       </section>
     </div>
@@ -475,8 +496,21 @@ function editForm(p, { returnToImporter = false } = {}) {
   const typeSelect = document.getElementById('pf_type');
   const customTypeInput = document.getElementById('pf_type_custom');
   const dailyWrap = document.getElementById('pf_daily_wrap');
+  const areaScope = document.getElementById('pf_area_scope');
+  const capacityScope = document.getElementById('pf_capacity_scope');
+  const capacityScopeWrap = document.getElementById('pf_capacity_scope_wrap');
   const selectedTypeValue = () => typeSelect.value === '__custom__' ? customTypeInput.value.trim() : typeSelect.value;
-  const syncSpecialtyFields = () => dailyWrap.classList.toggle('hidden', !isWaterProjectType(selectedTypeValue()));
+  const syncSpecialtyFields = () => {
+    const water = isWaterProjectType(selectedTypeValue()) || basis.dailyCapacity > 0;
+    dailyWrap.classList.toggle('hidden', !water);
+    capacityScopeWrap.classList.toggle('hidden', !water);
+  };
+  document.getElementById('pf_area').addEventListener('input', () => { areaScope.checked = false; });
+  document.getElementById('pf_daily').addEventListener('input', () => { capacityScope.checked = false; });
+  document.getElementById('pf_cost_scope').addEventListener('input', () => {
+    areaScope.checked = false;
+    capacityScope.checked = false;
+  });
   const syncCustomType = () => {
     const custom = typeSelect.value === '__custom__';
     customTypeInput.classList.toggle('hidden', !custom);
@@ -496,12 +530,16 @@ function editForm(p, { returnToImporter = false } = {}) {
     (result.suggestions || []).forEach(item => {
       const map = { type: 'pf_type', dailyCapacity: 'pf_daily', scale: 'pf_scale', process: 'pf_proc', structure: 'pf_struct' };
       const el = document.getElementById(map[item.field]);
-      if (el && item.suggestedValue) el.value = item.suggestedValue;
+      if (el && item.suggestedValue) {
+        if (item.field === 'dailyCapacity' && Number(el.value) !== Number(item.suggestedValue)) capacityScope.checked = false;
+        el.value = item.suggestedValue;
+      }
     });
     syncSpecialtyFields();
     toast(result.summary || 'AI 已识别项目信息', 'success');
   };
   document.getElementById('pf_save').onclick = async () => {
+    const taxStatus = document.getElementById('pf_tax_included').value;
     const obj = {
       id: p.id || null,
       name: document.getElementById('pf_name').value.trim(),
@@ -524,6 +562,10 @@ function editForm(p, { returnToImporter = false } = {}) {
       currency: document.getElementById('pf_currency').value,
       priceYear: document.getElementById('pf_price_year').value.trim(),
       stage: document.getElementById('pf_stage').value,
+      taxIncluded: taxStatus ? taxStatus === 'yes' : null,
+      costScope: document.getElementById('pf_cost_scope').value.trim(),
+      areaScopeConfirmed: areaScope.checked,
+      capacityScopeConfirmed: capacityScope.checked,
       status: document.getElementById('pf_status').value,
     };
     if (!obj.name) {
@@ -535,6 +577,14 @@ function editForm(p, { returnToImporter = false } = {}) {
       (typeSelect.value === '__custom__' ? customTypeInput : typeSelect).focus();
       return;
     }
+    const invalidScope = [
+      [areaScope, obj.area], [capacityScope, obj.dailyCapacity],
+    ].find(([control, scale]) => control.checked && (!obj.costScope || !(Number(scale) > 0)));
+    if (invalidScope) {
+      toast('请填写费用范围和对应的规模数值，再确认两者口径一致。', 'error');
+      invalidScope[0].focus();
+      return;
+    }
     try {
       const saved = await projectService.save(obj);
       if (obj.status === 'archived') await indicatorService.recompute();
@@ -543,6 +593,10 @@ function editForm(p, { returnToImporter = false } = {}) {
       if (returnToImporter) await window.__app.go('importer', { mode: 'hub', projectId: saved.id });
       else render();
     } catch (err) {
+      if (err?.code === 'PROJECT_CURRENCY_LOCKED') {
+        toast(err.message, 'error');
+        return;
+      }
       if (err?.code === 'ARCHIVE_BLOCKED') {
         toast(`暂不能收录：${archiveBlockerText(err.eligibility)}`, 'error');
         return;

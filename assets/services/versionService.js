@@ -10,6 +10,7 @@ import { dataEngineService } from './dataEngineService.js?v=6.15';
 import { groupForLine } from './boqService.js?v=6.15';
 import { assertProjectEditable } from './projectLockService.js?v=6.15';
 import { transactRecords } from '../data/importRepository.js?v=6.15';
+import { projectPricingBasis } from '../utils/pricingBasis.js?v=6.15';
 
 const QUOTE_PROJECT_FIELDS = [
   'name', 'code', 'type', 'scale', 'dailyCapacity', 'area', 'region', 'pricingRegion', 'pricingDate', 'priceYear', 'stage',
@@ -65,6 +66,7 @@ export const versionService = {
       createdAt: new Date().toISOString(),
       totalCost,
       currency: normalizeCurrency(project.currency),
+      pricingBasis: projectPricingBasis(project),
       lineCount: snapshotLines.length,
       missingPriceCount: snapshotLines.filter(line => lineMissingPrice(line)).length,
       costSettings: normalizeCostSettings(project.costSettings ?? {}),
@@ -107,6 +109,7 @@ export const versionService = {
           createdAt: new Date().toISOString(),
           totalCost: currentLines.reduce((sum, line) => sum + storedLineAmount(line), 0),
           currency: normalizeCurrency(project.currency),
+          pricingBasis: projectPricingBasis(project),
           lineCount: currentLines.length,
           missingPriceCount: currentLines.filter(line => lineMissingPrice(line)).length,
           backupOfRestoreId: version.id,

@@ -3,7 +3,11 @@ export function stats(arr) {
   if (!arr.length) return null;
   const sorted = [...arr].sort((a, b) => a - b);
   const n = sorted.length;
-  const q = p => sorted[Math.min(n - 1, Math.max(0, Math.floor(p * (n - 1))))];
+  const q = p => {
+    const index = p * (n - 1);
+    const lower = Math.floor(index);
+    return sorted[lower] + (sorted[Math.ceil(index)] - sorted[lower]) * (index - lower);
+  };
   return {
     n,
     min: sorted[0],

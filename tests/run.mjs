@@ -961,7 +961,7 @@ testCosting();
 testSpecialtyMatching();
 testQuotaPagination();
 testCostEstimationMath();
-testIndicatorAggregation();
+await testIndicatorAggregation();
 testProjectCurrencies();
 testBackupSafeAIConfig();
 testAISystemPromptPresets();
@@ -1356,7 +1356,7 @@ async function testDataEngine() {
   await repo.dataJobRepo.replaceAll([]);
   await repo.dataQualityReportRepo.replaceAll([]);
   await repo.indicatorRepo.replaceAll([]);
-  await repo.projectRepo.replaceAll([{ id: 'p2', name: '沉淀项目', type: '水厂', scale: '中型', structure: '钢筋砼', status: 'doing', totalCost: 100 }]);
+  await repo.projectRepo.replaceAll([{ id: 'p2', name: '沉淀项目', type: '水厂', scale: '中型', structure: '钢筋砼', status: 'doing', totalCost: 100, currency: 'CNY', region: '江苏', priceYear: '2026', stage: '投标报价', taxIncluded: false, costScope: '建安工程费' }]);
   await repo.boqRepo.replaceAll([
     { id: 'l21', projectId: 'p2', quotaItemId: 'q1', code: '001', name: '土方', feature: '综合', unit: 'm³', qty: 10, factor: 1, unitPrice: 10, amount: 100 },
     { id: 'l22', projectId: 'p2', quotaItemId: '', code: '002', name: '缺价项', feature: '', unit: 'm²', qty: 0, factor: 1, unitPrice: 0, amount: 0 },

@@ -8,8 +8,10 @@ import { archiveEligibility } from './projectWorkflow.js?v=6.15';
 import { versionService } from './versionService.js?v=6.15';
 import { recordProjectLifecycleEvent } from './projectLockService.js?v=6.15';
 import { normalizeSpecialty } from '../utils/specialty.js?v=6.15';
+import { calendarDate, projectPricingBasis } from '../utils/pricingBasis.js?v=6.15';
 
 export function normalizeProjectMetadata(data = {}) {
+  const basis = projectPricingBasis(data);
   const priceYear = String(data.priceYear || '').trim();
   return {
     ...data,
@@ -17,11 +19,15 @@ export function normalizeProjectMetadata(data = {}) {
     client: String(data.client || '').trim(),
     region: String(data.region || '').trim(),
     pricingRegion: normalizePricingRegion(data.pricingRegion),
-    pricingDate: isLocalDate(data.pricingDate) ? data.pricingDate : '',
+    pricingDate: calendarDate(data.pricingDate),
     stage: String(data.stage || '').trim(),
     ...(data.specialty !== undefined ? { specialty: normalizeSpecialty(data.specialty) } : {}),
-    priceYear: /^\d{4}$/.test(priceYear) ? priceYear : '',
-    currency: normalizeCurrency(data.currency),
+    priceYear: basis.pricingDate.slice(0, 4) || (/^\d{4}$/.test(priceYear) ? priceYear : ''),
+    currency: normalizeCurrency(data.currency, data.id ? '' : 'CNY'),
+    ...('taxIncluded' in data ? { taxIncluded: basis.taxIncluded } : {}),
+    ...('costScope' in data ? { costScope: basis.costScope } : {}),
+    ...('areaScopeConfirmed' in data ? { areaScopeConfirmed: basis.areaScopeConfirmed } : {}),
+    ...('capacityScopeConfirmed' in data ? { capacityScopeConfirmed: basis.capacityScopeConfirmed } : {}),
   };
 }
 
@@ -31,8 +37,6 @@ function normalizePricingRegion(region = {}) {
   };
 }
 
-function isLocalDate(value) { return /^\d{4}-\d{2}-\d{2}$/.test(String(value || '')); }
-
 export const projectService = {
   async list() { return await projectRepo.all(); },
   async get(id) { return await projectRepo.findById(id); },
@@ -40,8 +44,8 @@ export const projectService = {
   async save(data) {
     const obj = normalizeProjectMetadata(data);
     const current = obj.id ? await projectRepo.findById(obj.id) : null;
-    const currentCurrency = normalizeCurrency(current?.currency);
-    if (current && currentCurrency !== obj.currency) {
+    const currentCurrency = normalizeCurrency(current?.currency, '');
+    if (current && (currentCurrency || 'CNY') !== (obj.currency || 'CNY')) {
       const [lines, versions] = await Promise.all([boqRepo.byProject(obj.id), versionRepo.byProject(obj.id)]);
       if (lines.length || versions.length || Number(current.totalCost || 0) !== 0) {
         const error = new Error('项目已有计价数据，不能直接修改本位币。请新建项目后按目标币种重新导入或编制。');
