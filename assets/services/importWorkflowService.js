@@ -16,8 +16,12 @@ import { readBoqLibrarySnapshot } from '../data/boqLibraryWorkbook.js?v=6.15';
 
 import { indexIdentities, quotaIdentity, quotaFileIdentity, quotaMatchesQualifiers, quotaImportCurrency, libraryIdentity } from './importIdentity.js?v=6.15';
 
+export function defaultProjectBoqAmountRule(regions = []) {
+  return regions.some(region => region.quoteWorkbook) ? 'sourceAmount' : 'calculated';
+}
+
 export function analyzeImport(regions = [], {
-  targetType = 'project_boq', mappings = {}, fixedValues = {}, amountRule = 'calculated', selectedRegionIds = null,
+  targetType = 'project_boq', mappings = {}, fixedValues = {}, amountRule, selectedRegionIds = null,
 } = {}) {
   const schema = getImportSchema(targetType);
   const resourceImport = targetType === 'material' || targetType === 'equipment';
@@ -25,13 +29,18 @@ export function analyzeImport(regions = [], {
   const quotaImport = bundleImport || targetType === 'quota';
   const verifyNumbers = quotaImport || targetType === 'project_boq';
   const selected = new Set(selectedRegionIds || regions.map(region => region.id));
+  const selectedRegions = regions.filter(region => selected.has(region.id));
+  const resolvedAmountRule = amountRule ?? (targetType === 'project_boq' ? defaultProjectBoqAmountRule(selectedRegions) : 'calculated');
   const analyzedRegions = [];
   const outputRows = [];
   const skippedRows = [];
   const hierarchyRows = [];
 
-  regions.filter(region => selected.has(region.id)).forEach(region => {
+  selectedRegions.forEach(region => {
     const regionKind = detectProjectBoqRegionKind(region, targetType);
+    const quoteWorkbook = targetType === 'project_boq' ? region.quoteWorkbook : null;
+    const quoteColumns = quoteWorkbook
+      ? Object.fromEntries(region.columns.map(column => [column.leaf, column.id])) : null;
     const requiredFields = schema.fields.filter(field => isImportFieldRequired(field, targetType, region));
     const automatic = buildImportColumnMapping(region.columns, region.rows, targetType);
     const configured = mappings[region.signature] || mappings[region.id] || {};
@@ -86,12 +95,14 @@ export function analyzeImport(regions = [], {
           sectionCode: hierarchyContext.sectionCode, sectionName: hierarchyContext.sectionName,
           sourceAmount: readMappedValue(sourceRow, fieldState.amount),
         });
+        if (quoteWorkbook) Object.assign(hierarchyContext, { sectionCode: '', sectionName: '', sectionRowNumber: null });
         return;
       }
       if (sourceRow.kind !== 'detail' && !bundleDetail) return;
       const values = {};
       const provided = {};
       const currencies = new Set();
+      if (quoteWorkbook) currencies.add(quoteWorkbook.currency);
       schema.fields.forEach(field => {
         const state = fieldState[field.key];
         if ((resourceImport || quotaImport) && state.sourceType === 'none') return;
@@ -110,18 +121,18 @@ export function analyzeImport(regions = [], {
           ? normalizeImportNumber(input, { fallback: null, allowPercent: false })
           : normalizeImportValue(input, field.kind);
       });
-      const normalized = normalizeTargetRow(values, targetType, amountRule, { regionKind, provided, currencies });
+      const normalized = normalizeTargetRow(values, targetType, resolvedAmountRule, { regionKind, provided, currencies });
       if (targetType === 'project_boq') {
-        const sectionCode = hierarchyContext.sectionCode || normalized.sourceSectionCode || '';
-        const sectionName = hierarchyContext.sectionName || normalized.sourceSectionName || '';
+        const scope = quoteColumns ? readQuoteScope(sourceRow, quoteColumns, hierarchyContext) : hierarchyContext;
+        const sectionName = quoteColumns ? scope.sectionName : scope.sectionName || normalized.sourceSectionName || '';
         Object.assign(normalized, {
           sourceSheetName: region.sheetName || '',
           sourceDocumentTitle: region.title || '',
-          sourceUnitName: hierarchyContext.unitName,
-          sourceSectionCode: sectionCode,
+          sourceUnitName: scope.unitName,
+          sourceSectionCode: scope.sectionCode,
           sourceSectionName: sectionName,
-          sourceSectionPath: [hierarchyContext.unitName, sectionName].filter(Boolean),
-          sourceSectionRowNumber: hierarchyContext.sectionRowNumber,
+          sourceSectionPath: [scope.unitName, sectionName].filter(Boolean),
+          sourceSectionRowNumber: scope.sectionRowNumber,
           sourceRowNumber: sourceRow.sourceRowNumber,
         });
       }
@@ -157,7 +168,7 @@ export function analyzeImport(regions = [], {
   return {
     targetType,
     schema,
-    amountRule,
+    amountRule: resolvedAmountRule,
     regions: analyzedRegions,
     rows: outputRows,
     hierarchyRows,
@@ -465,7 +476,7 @@ function validateTargetRow(row, requiredFields, { targetType, regionKind }) {
 }
 
 export function detectProjectBoqRegionKind(region = {}, targetType = 'project_boq') {
-  if (targetType !== 'project_boq') return 'detail_boq';
+  if (targetType !== 'project_boq' || region.quoteWorkbook) return 'detail_boq';
   const headerText = [
     region.sheetName, region.title,
     ...(region.columns || []).flatMap(column => [column.displayName, column.leaf, ...(column.path || [])]),
@@ -517,6 +528,19 @@ function readSourceSection(sourceRow, fieldState) {
   const code = String(mappedCode || (fallback.length > 1 && /^\w[\w.-]*$/.test(fallback[0]) ? fallback[0] : '')).trim();
   const name = String(mappedName || fallback.find(value => value !== code) || '').trim();
   return { code, name };
+}
+
+function readQuoteScope(sourceRow, columns, context) {
+  const read = label => String(sourceRow.values[columns[label]] ?? '').trim();
+  const unitName = read('单位工程');
+  // Earlier quote exports put the unit and section together in the heading.
+  const joinedName = context.sectionName;
+  const prefix = `${unitName} / `;
+  const legacyName = joinedName === unitName ? '' : unitName && joinedName.startsWith(prefix)
+    ? joinedName.slice(prefix.length) : joinedName;
+  const sectionCode = columns['分部编码'] ? read('分部编码') : context.sectionCode;
+  const sectionName = columns['分部名称'] ? read('分部名称') : legacyName;
+  return { unitName, sectionCode, sectionName, sectionRowNumber: unitName || sectionCode || sectionName ? context.sectionRowNumber : null };
 }
 
 function readMappedValue(sourceRow, field = {}) {

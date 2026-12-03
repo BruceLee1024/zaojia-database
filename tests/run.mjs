@@ -1185,6 +1185,8 @@ async function testQuoteWorkbookTrace() {
         sourceUnitName: '配电房', sourceSectionCode: 'A', sourceSectionName: '安装' },
       { id: 'a2', projectId: 'bid', code: '03', name: '支架', qty: 1, unit: '项', unitPrice: 50, amount: 50,
         sourceUnitName: '泵房', sourceSectionCode: 'A', sourceSectionName: '安装' },
+      { id: 'n1', projectId: 'bid', code: '04', name: '报价折让后核定为零', qty: 1, unit: '项', unitPrice: 20, amount: 0,
+        amountRule: 'sourceAmount', sourceAmount: 0 },
     ]);
     await projectBoqQuotaRelationRepo.replaceAll([{
       id: 'r1', projectId: 'bid', projectBoqLineId: 'a2', quotaItemId: 'quota-01',
@@ -1218,15 +1220,42 @@ async function testQuoteWorkbookTrace() {
     const bytes = new Uint8Array(XLSX.write(exported, { type: 'array', bookType: 'xlsx' }));
     const file = await parseImportFile(new File([bytes], '报价.xlsx'));
     const regions = detectImportRegions(file, { schema: getImportSchema('project_boq') });
-    const preview = analyzeImport(regions, { amountRule: 'sourceAmount' });
-    assert.equal(preview.counts.valid, 3);
-    assert.deepEqual(preview.rows.map(row => row.data.sourceCurrency), ['USD', 'USD', 'USD']);
+    const preview = analyzeImport(regions);
+    assert.equal(preview.amountRule, 'sourceAmount');
+    assert.equal(preview.counts.valid, 4);
+    assert.deepEqual(preview.rows.map(row => row.data.sourceCurrency), ['USD', 'USD', 'USD', 'USD']);
+    assert.deepEqual(preview.rows.map(({ data }) => [data.sourceUnitName, data.sourceSectionCode, data.sourceSectionName, data.amount]), [
+      ['泵房', 'A', '安装', 90], ['泵房', 'A', '安装', 50], ['配电房', 'A', '安装', 60], ['', '', '', 0],
+    ]);
+    assert.equal(preview.rows[3].data.sourceSectionRowNumber, null);
+    const recalculated = analyzeImport(regions, { amountRule: 'calculated' });
+    assert.deepEqual(recalculated.rows.map(({ data }) => data.amount), [100, 50, 60, 20]);
     const applied = await commitImport(preview, { projectId: 'usd' });
-    assert.equal(applied.counts.committed, 3);
+    assert.equal(applied.counts.committed, 4);
     assert.equal((await projectRepo.findById('usd')).totalCost, 200);
+    const imported = await boqRepo.byProject('usd');
+    assert.deepEqual(imported.map(line => [line.sourceUnitName, line.sourceSectionName, line.amount]),
+      [['泵房', '安装', 90], ['泵房', '安装', 50], ['配电房', '安装', 60], ['', '', 0]]);
     const rejected = await commitImport(preview, { projectId: 'cny' });
     assert.equal(rejected.counts.committed, 0);
     assert.ok(rejected.rows.every(row => row.issues.some(issue => issue.code === 'boq_currency_mismatch')));
+
+    const oldRows = rows.map(row => row.slice(0, 15));
+    const oldInfo = XLSX.utils.sheet_to_json(exported.Sheets['报价信息'], { header: 1 }).filter(row => row[0] !== '报价文件格式');
+    async function analyzeWorkbook(detailRows, infoRows) {
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(detailRows), '工程量清单');
+      if (infoRows) XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(infoRows), '报价信息');
+      const buffer = new Uint8Array(XLSX.write(workbook, { type: 'array', bookType: 'xlsx' }));
+      const parsed = await parseImportFile(new File([buffer], '待导入.xlsx'));
+      return analyzeImport(detectImportRegions(parsed, { schema: getImportSchema('project_boq') }));
+    }
+    const previousFormat = await analyzeWorkbook(oldRows, oldInfo);
+    assert.deepEqual(previousFormat.rows.map(({ data }) => [data.sourceUnitName, data.sourceSectionName, data.amount]),
+      [['泵房', '安装', 90], ['泵房', '安装', 50], ['配电房', '安装', 60], ['', '', 0]]);
+    const unrelatedFile = await analyzeWorkbook([oldRows[3].slice(0, 8), device.slice(0, 8)]);
+    assert.equal(unrelatedFile.amountRule, 'calculated');
+    assert.equal(unrelatedFile.rows[0].data.amount, 100);
 
     await exportBOQExcel(current, await boqRepo.byProject('bid'));
     const draftInfo = new Map(XLSX.utils.sheet_to_json(exported.Sheets['报价信息'], { header: 1 }));

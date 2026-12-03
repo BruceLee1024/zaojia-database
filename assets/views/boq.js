@@ -1723,7 +1723,7 @@ async function openQuoteExport(projectId) {
       <label for="quoteExportVersion" class="block font-medium text-slate-800">报价来源</label>
       <select id="quoteExportVersion" name="versionId" class="h-10 w-full rounded border border-slate-300 bg-white px-2">
         <option value="">当前工作稿</option>
-        ${versions.map(version => `<option value="${esc(version.id)}" ${version.id === project.archivedSnapshotVersionId ? 'selected' : ''}>${esc(version.name)} · ${esc(formatTime(version.createdAt))}</option>`).join('')}
+        ${versions.map(version => `<option value="${esc(version.id)}" ${project.status === 'archived' && version.id === project.archivedSnapshotVersionId ? 'selected' : ''}>${esc(version.name)} · ${esc(formatTime(version.createdAt))}</option>`).join('')}
       </select>
     </form>
   `, `
