@@ -1,6 +1,5 @@
 // 视图：我的项目
 import { projectService } from '../services/projectService.js?v=6.15';
-import { indicatorService } from '../services/indicatorService.js?v=6.15';
 import { boqRepo, versionRepo } from '../data/repository.js?v=6.15';
 import { fmt, fmtMoney, esc, openModal, closeModal, toast, scopedDom } from '../utils/dom.js?v=6.15';
 import { lineMissingPrice } from '../utils/quotaPricing.js?v=6.15';
@@ -587,7 +586,6 @@ function editForm(p, { returnToImporter = false } = {}) {
     }
     try {
       const saved = await projectService.save(obj);
-      if (obj.status === 'archived') await indicatorService.recompute();
       closeModal();
       toast('已保存', 'success');
       if (returnToImporter) await window.__app.go('importer', { mode: 'hub', projectId: saved.id });

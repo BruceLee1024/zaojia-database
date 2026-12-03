@@ -1557,7 +1557,8 @@ function saveVersion(projectId, original = null) {
 }
 
 async function manageVersions(projectId) {
-  const versions = await versionService.listByProject(projectId);
+  const [versions, project] = await Promise.all([versionService.listByProject(projectId), projectRepo.findById(projectId)]);
+  const activeSnapshotId = project?.status === 'archived' ? project.archivedSnapshotVersionId : '';
   openModal('报价版本管理', `
     <div class="space-y-3 text-sm">
       <div class="flex items-center gap-2">
@@ -1596,7 +1597,9 @@ async function manageVersions(projectId) {
                   <button class="text-emerald-700 hover:underline text-xs ml-2" data-review-ver="${v.id}">复盘</button>
                   <button class="text-blue-700 hover:underline text-xs ml-2" data-restore-ver="${v.id}">恢复</button>
                   <button class="text-teal-700 hover:underline text-xs ml-2" data-correct-ver="${esc(v.id)}">另存校正版本</button>
-                  <button class="text-red-600 hover:underline text-xs ml-2" data-del-ver="${v.id}">删除</button>
+                  ${v.id === activeSnapshotId
+                    ? '<span class="text-slate-500 text-xs ml-2">当前归档</span>'
+                    : `<button class="text-red-600 hover:underline text-xs ml-2" data-del-ver="${esc(v.id)}">删除</button>`}
                 </td>
               </tr>
             `).join('') || `<tr><td colspan="7" class="py-10 text-center text-gray-400">还没有报价版本。点击「保存版本」创建第一个快照。</td></tr>`}
@@ -1641,9 +1644,16 @@ async function manageVersions(projectId) {
   });
   document.querySelectorAll('[data-del-ver]').forEach(btn => btn.onclick = async () => {
     if (!confirm('删除该报价版本？此操作不会影响当前清单。')) return;
-    await versionService.remove(btn.dataset.delVer);
-    toast('已删除版本', 'success');
-    manageVersions(projectId);
+    btn.disabled = true;
+    try {
+      await versionService.remove(btn.dataset.delVer);
+      toast('已删除版本', 'success');
+      await manageVersions(projectId);
+    } catch (error) {
+      toast(error.message || '删除报价版本失败', 'error');
+    } finally {
+      btn.disabled = false;
+    }
   });
 }
 

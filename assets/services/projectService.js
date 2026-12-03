@@ -9,6 +9,7 @@ import { versionService } from './versionService.js?v=6.15';
 import { recordProjectLifecycleEvent } from './projectLockService.js?v=6.15';
 import { normalizeSpecialty } from '../utils/specialty.js?v=6.15';
 import { calendarDate, projectPricingBasis } from '../utils/pricingBasis.js?v=6.15';
+import { transactRecords } from '../data/importRepository.js?v=6.15';
 
 export function normalizeProjectMetadata(data = {}) {
   const basis = projectPricingBasis(data);
@@ -42,51 +43,35 @@ export const projectService = {
   async get(id) { return await projectRepo.findById(id); },
 
   async save(data) {
-    const obj = normalizeProjectMetadata(data);
-    const current = obj.id ? await projectRepo.findById(obj.id) : null;
-    const currentCurrency = normalizeCurrency(current?.currency, '');
-    if (current && (currentCurrency || 'CNY') !== (obj.currency || 'CNY')) {
-      const [lines, versions] = await Promise.all([boqRepo.byProject(obj.id), versionRepo.byProject(obj.id)]);
-      if (lines.length || versions.length || Number(current.totalCost || 0) !== 0) {
-        const error = new Error('项目已有计价数据，不能直接修改本位币。请新建项目后按目标币种重新导入或编制。');
-        error.code = 'PROJECT_CURRENCY_LOCKED';
-        throw error;
-      }
-    }
-    if (current?.status === 'archived') {
-      const error = new Error('已收录案例不能直接编辑。请先解锁修订。');
-      error.code = 'PROJECT_ARCHIVED_READONLY';
-      throw error;
-    }
-    obj.typeKey = [obj.type, obj.scale, obj.structure].filter(Boolean).join(' / ');
-    if (obj.status === 'archived') {
-      const [current, lines, versions] = await Promise.all([
-        Promise.resolve(current),
-        obj.id ? boqRepo.byProject(obj.id) : Promise.resolve([]),
-        obj.id ? versionRepo.byProject(obj.id) : Promise.resolve([]),
-      ]);
-      if (current?.status !== 'archived') {
-        const eligibility = archiveEligibility({ ...(current || obj), ...obj }, lines, versions);
-        if (!eligibility.allowed) {
-          const err = new Error('项目暂不能归档，请先处理阻断项');
-          err.code = 'ARCHIVE_BLOCKED';
-          err.eligibility = eligibility;
-          throw err;
+    return transactRecords(async repos => {
+      const obj = normalizeProjectMetadata(data);
+      const current = obj.id ? await repos.projectRepo.findById(obj.id) : null;
+      const currentCurrency = normalizeCurrency(current?.currency, '');
+      if (current && (currentCurrency || 'CNY') !== (obj.currency || 'CNY')) {
+        const [lines, versions] = await Promise.all([repos.boqRepo.byProject(obj.id), repos.versionRepo.byProject(obj.id)]);
+        if (lines.length || versions.length || Number(current.totalCost || 0) !== 0) {
+          const error = new Error('项目已有计价数据，不能直接修改本位币。请新建项目后按目标币种重新导入或编制。');
+          error.code = 'PROJECT_CURRENCY_LOCKED';
+          throw error;
         }
       }
-      if (!obj.archivedAt) obj.archivedAt = new Date().toISOString();
-    }
-    if (obj.id && current?.status !== 'archived' && obj.status === 'archived') {
-      await projectRepo.update(obj.id, { ...obj, status: 'doing' });
-      return await this.archive(obj.id, { snapshotName: obj.archiveSnapshotName || '' });
-    }
-    if (obj.id) {
-      const updated = await projectRepo.update(obj.id, obj);
+      if (current?.status === 'archived') {
+        const error = new Error('已收录案例不能直接编辑。请先解锁修订。');
+        error.code = 'PROJECT_ARCHIVED_READONLY';
+        throw error;
+      }
+      obj.typeKey = [obj.type, obj.scale, obj.structure].filter(Boolean).join(' / ');
+      if (obj.status === 'archived' && !current) throw archiveBlocked(archiveEligibility(obj));
+      if (obj.id && !current) return null;
+      const updated = { ...current, ...obj, id: obj.id || uid() };
+      if (obj.status === 'archived') {
+        updated.status = 'doing';
+        await repos.projectRepo.upsert(updated);
+        return archiveProject(updated, obj.archiveSnapshotName, repos);
+      }
+      await repos.projectRepo.upsert(updated);
       return updated;
-    }
-    obj.id = uid();
-    await projectRepo.upsert(obj);
-    return obj;
+    });
   },
 
   async remove(id) {
@@ -111,50 +96,30 @@ export const projectService = {
   },
 
   async archive(id, { snapshotName = '' } = {}) {
-    const [p, lines, versions] = await Promise.all([
-      projectRepo.findById(id),
-      boqRepo.byProject(id),
-      versionRepo.byProject(id),
-    ]);
-    if (!p) return null;
-    if (p.status !== 'archived') {
-      const eligibility = archiveEligibility(p, lines, versions);
-      if (!eligibility.allowed) {
-        const err = new Error('项目暂不能归档，请先处理阻断项');
-        err.code = 'ARCHIVE_BLOCKED';
-        err.eligibility = eligibility;
-        throw err;
-      }
-    }
-    if (p.status === 'archived') return p;
-    const snapshot = await versionService.createFromCurrent(id, {
-      name: snapshotName || `案例归档快照 · ${p.name || '项目'}`,
-      note: '项目收录为案例时自动创建的不可变快照。',
+    return transactRecords(async repos => {
+      const project = await repos.projectRepo.findById(id);
+      if (!project) return null;
+      return archiveProject(project, snapshotName, repos);
     });
-    const archivedAt = new Date().toISOString();
-    const updated = await projectRepo.update(id, {
-      status: 'archived', archivedAt, archivedSnapshotVersionId: snapshot.id,
-      revisionCount: Number(p.revisionCount || 0),
-    });
-    const event = await recordProjectLifecycleEvent(id, 'archived', { snapshotVersionId: snapshot.id, revisionCount: Number(p.revisionCount || 0) });
-    await dataEngineService.ingestArchivedProject(id, { versionId: snapshot.id });
-    return { ...updated, archivedSnapshotVersionId: snapshot.id, lifecycleEvent: event };
   },
 
   async unlockForRevision(id, reason = '') {
-    const project = await projectRepo.findById(id);
-    if (!project) throw new Error('项目不存在');
-    if (project.status !== 'archived') return project;
-    const revisionCount = Number(project.revisionCount || 0) + 1;
-    await dataEngineService.discardProjectArtifacts(id);
-    const updated = await projectRepo.update(id, {
-      status: 'doing', revisionCount, unlockedAt: new Date().toISOString(),
-      unlockReason: String(reason || '').trim(),
+    return transactRecords(async repos => {
+      const project = await repos.projectRepo.findById(id);
+      if (!project) throw new Error('项目不存在');
+      if (project.status !== 'archived') return project;
+      const revisionCount = Number(project.revisionCount || 0) + 1;
+      const unlockReason = String(reason || '').trim();
+      const updated = {
+        ...project, status: 'doing', revisionCount, unlockedAt: new Date().toISOString(), unlockReason,
+      };
+      await repos.projectRepo.upsert(updated);
+      await dataEngineService.discardProjectArtifacts(id, {}, repos);
+      const event = await recordProjectLifecycleEvent(id, 'unlocked_for_revision', {
+        snapshotVersionId: project.archivedSnapshotVersionId || '', revisionCount, reason: unlockReason,
+      }, repos.projectLifecycleEventRepo);
+      return { ...updated, lifecycleEvent: event };
     });
-    const event = await recordProjectLifecycleEvent(id, 'unlocked_for_revision', {
-      snapshotVersionId: project.archivedSnapshotVersionId || '', revisionCount, reason: String(reason || '').trim(),
-    });
-    return { ...updated, lifecycleEvent: event };
   },
 
   /** 项目总造价 = 清单合价汇总（不直接调用，从 boqService 走） */
@@ -162,6 +127,32 @@ export const projectService = {
     return await recomputeProjectCost(id);
   },
 };
+
+async function archiveProject(project, snapshotName, repos) {
+  if (project.status === 'archived') return project;
+  const [lines, versions] = await Promise.all([repos.boqRepo.byProject(project.id), repos.versionRepo.byProject(project.id)]);
+  const eligibility = archiveEligibility(project, lines, versions);
+  if (!eligibility.allowed) throw archiveBlocked(eligibility);
+  const snapshot = await versionService.createFromCurrent(project.id, {
+    name: snapshotName || `案例归档快照 · ${project.name || '项目'}`,
+    note: '项目收录为案例时自动创建的不可变快照。',
+    repos,
+  });
+  const updated = {
+    ...project, status: 'archived', archivedAt: new Date().toISOString(),
+    archivedSnapshotVersionId: snapshot.id, revisionCount: Number(project.revisionCount || 0),
+  };
+  await repos.projectRepo.upsert(updated);
+  const event = await recordProjectLifecycleEvent(project.id, 'archived', {
+    snapshotVersionId: snapshot.id, revisionCount: updated.revisionCount,
+  }, repos.projectLifecycleEventRepo);
+  await dataEngineService.ingestArchivedProject(project.id, { versionId: snapshot.id }, repos);
+  return { ...updated, lifecycleEvent: event };
+}
+
+function archiveBlocked(eligibility) {
+  return Object.assign(new Error('项目暂不能归档，请先处理阻断项'), { code: 'ARCHIVE_BLOCKED', eligibility });
+}
 
 async function snapshotProjectStores() {
   const [projects, boq, quotaRelations, versions, facts, candidates, jobs, reports, events] = await Promise.all([

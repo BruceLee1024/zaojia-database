@@ -16,10 +16,10 @@ export async function assertProjectEditableById(projectId, repo = projectRepo) {
   return assertProjectEditable(await repo.findById(projectId));
 }
 
-export async function recordProjectLifecycleEvent(projectId, type, detail = {}) {
+export async function recordProjectLifecycleEvent(projectId, type, detail = {}, repo = projectLifecycleEventRepo) {
   const event = {
     id: uid(), projectId, type, detail: { ...detail }, createdAt: new Date().toISOString(),
   };
-  await projectLifecycleEventRepo.upsert(event);
+  await repo.upsert(event);
   return event;
 }
