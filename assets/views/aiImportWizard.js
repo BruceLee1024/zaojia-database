@@ -4,7 +4,7 @@ import { buildHeaderTree, buildImportRows, detectImportRegions } from '../data/i
 import { buildImportColumnMapping } from '../services/importMappingService.js?v=6.15&build=20261127r1';
 import { getImportSchema } from '../services/importSchemaService.js?v=6.15&build=20261127r1';
 import { recognizeImportColumns, recognizeImportRegion, reviewImportQuality } from '../services/aiImportRecognitionService.js?v=6.15&build=20261127r1';
-import { analyzeImport, commitImport, detectProjectBoqRegionKind, isImportFieldRequired, planImport, recoverImportBatch } from '../services/importWorkflowService.js?v=6.15&build=20261127r1';
+import { analyzeImport, commitImport, defaultProjectBoqAmountRule, detectProjectBoqRegionKind, isImportFieldRequired, planImport, recoverImportBatch } from '../services/importWorkflowService.js?v=6.15&build=20261127r1';
 import { listMappingTemplates, markMappingTemplateUsed, saveMappingTemplate } from '../services/importMappingTemplateService.js?v=6.15';
 import { listImportBatches, newImportBatchId } from '../data/importRepository.js?v=6.15';
 import { getDataProfile } from '../data/storage.js?v=6.15';
@@ -524,6 +524,7 @@ async function chooseFile(workspace, file) {
     state.workbook = workbook;
     state.fileName = file.name;
     state.regions = detectImportRegions(workbook, { schema: getImportSchema(targetType) });
+    if (targetType === 'project_boq') state.amountRule = defaultProjectBoqAmountRule(state.regions);
     state.selectedRegionIds = new Set(state.regions.filter(region => !region.hidden && region.rows.length && region.confidence !== 'low').map(region => region.id));
     state.step = 'regions';
     if (!state.regions.length) toast('未自动发现数据区，请检查文件表头', 'error');

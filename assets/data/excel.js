@@ -16,6 +16,11 @@ import { ensureXlsx } from '../utils/vendorLoader.js?v=6.15&build=20261117b';
 
 const HEADER_QUOTA  = ['清单名称', '项目特征', '工作内容', '工程量计算规则', '单位', '综合单价', '综合单价组成'];
 const HEADER_BOQ    = ['序号', '项目编码', '项目名称', '项目特征', '计量单位', '工程数量', '综合单价', '合价'];
+const QUOTE_DETAIL_SHEET = '工程量清单';
+const QUOTE_INFO_SHEET = '报价信息';
+const QUOTE_FORMAT = '造价数据库报价单 1';
+const QUOTE_SOURCE_HEADERS = ['币种', '单位工程', '原始资料', '原始工作表', '原表行', '导入批次', '计价依据'];
+const QUOTE_SECTION_HEADERS = ['分部编码', '分部名称'];
 const QUOTA_BREAKDOWN_HEADERS = ['人工', '材料', '设备', '机械', '管理费', '利润', '风险'];
 export const QUOTA_EXPORT_HEADERS = [
   '专业', '分类', '定额编码', '清单名称', '项目特征', '工作内容', '工程量计算规则', '单位', '综合单价',
@@ -111,6 +116,7 @@ export async function parseImportFile(file, options = {}) {
   });
   sheets.forEach(sheet => warnings.push(...sheet.warnings));
   if (!sheets.some(sheet => sheet.matrix.some(row => row.some(cell => String(cell ?? '').trim())))) throw new Error('文件中没有可读取的数据');
+  markExportedQuoteSheet(sheets);
   return {
     fileName,
     fileType: extension,
@@ -119,6 +125,21 @@ export async function parseImportFile(file, options = {}) {
     warnings: [...new Set(warnings)],
     csv: csvMeta,
   };
+}
+
+function markExportedQuoteSheet(sheets) {
+  const details = sheets.find(sheet => sheet.name === QUOTE_DETAIL_SHEET);
+  const info = sheets.find(sheet => sheet.name === QUOTE_INFO_SHEET);
+  if (!details || info?.matrix[0]?.[0] !== '项目信息' || info.matrix[0][1] !== '记录值') return;
+  const metadata = new Map(info.matrix.slice(1).map(row => [row[0], row[1]]));
+  const currency = normalizeCurrency(metadata.get('报价币种'), '');
+  if (!currency || !metadata.get('报价版本') || !metadata.has('报价合计')) return;
+  const format = metadata.get('报价文件格式');
+  if (format && format !== QUOTE_FORMAT) return;
+  const expected = [...HEADER_BOQ, ...QUOTE_SOURCE_HEADERS, ...(format ? QUOTE_SECTION_HEADERS : [])];
+  if (details.matrix.some(row => expected.every(header => row.includes(header)))) {
+    details.quoteWorkbook = { currency };
+  }
 }
 
 function keepExcelPercentCells(worksheet, matrix, start) {
@@ -436,8 +457,6 @@ export function rowToBoqLibraryItem(row) {
   };
 }
 
-const QUOTE_SOURCE_HEADERS = ['币种', '单位工程', '原始资料', '原始工作表', '原表行', '导入批次', '计价依据'];
-
 /** 导出当前工作稿或指定版本。已保存的报价使用该版本的清单和计价资料。 */
 export async function exportBOQExcel(project, boq = [], { version = null, quotaRelations = [] } = {}) {
   const XLSX = await ensureXlsx();
@@ -466,7 +485,7 @@ export async function exportBOQExcel(project, boq = [], { version = null, quotaR
     [`项目名称：${context.name || '未填写'}`],
     [`报价版本：${versionLabel}    币种：${currency}`],
     [],
-    [...HEADER_BOQ, ...QUOTE_SOURCE_HEADERS],
+    [...HEADER_BOQ, ...QUOTE_SOURCE_HEADERS, ...QUOTE_SECTION_HEADERS],
   ];
   let sequence = 0;
   groups.forEach(({ section: [unit, code, section], lines, total }) => {
@@ -480,7 +499,7 @@ export async function exportBOQExcel(project, boq = [], { version = null, quotaR
         ++sequence, line.code || '', line.name, line.feature || '', line.unit || '',
         Number(line.qty || 0), Number(line.unitPrice || 0), storedLineAmount(line),
         currency, unit, line.sourceName || line.sourceDocumentTitle || '未记录', line.sourceSheetName || '未记录',
-        String(lineNumber), line.batchId || '', quoteLineBasis(line, links),
+        String(lineNumber), line.batchId || '', quoteLineBasis(line, links), code, section,
       ]);
     });
     if (label || code) aoa.push(['', '', '分部小计', '', '', '', '', total]);
@@ -495,17 +514,18 @@ export async function exportBOQExcel(project, boq = [], { version = null, quotaR
     ['计价日期', context.pricingDate || ''], ['价格年份', context.priceYear || ''], ['计价阶段', context.stage || ''],
     ['报价版本', versionLabel], ['版本编号', version?.id || ''], ['版本保存时间', version?.createdAt || ''],
     ['报价币种', currency], ['报价合计', total], ['导出时间', exportedAt.toISOString()],
+    ['报价文件格式', QUOTE_FORMAT],
   ];
   if (version && !version.projectSnapshot) metadata.push(['项目资料', '旧版本使用当前项目资料']);
   if (version && !version.currency) metadata.push(['币种依据', '旧版本使用当前项目本位币']);
 
   const ws = XLSX.utils.aoa_to_sheet(aoa);
-  ws['!cols'] = [6, 14, 36, 50, 10, 12, 12, 14, 10, 24, 30, 22, 12, 24, 56].map(wch => ({ wch }));
+  ws['!cols'] = [6, 14, 36, 50, 10, 12, 12, 14, 10, 24, 30, 22, 12, 24, 56, 14, 24].map(wch => ({ wch }));
   const info = XLSX.utils.aoa_to_sheet(metadata);
   info['!cols'] = [{ wch: 26 }, { wch: 46 }];
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, '工程量清单');
-  XLSX.utils.book_append_sheet(wb, info, '报价信息');
+  XLSX.utils.book_append_sheet(wb, ws, QUOTE_DETAIL_SHEET);
+  XLSX.utils.book_append_sheet(wb, info, QUOTE_INFO_SHEET);
   XLSX.writeFile(wb, `${context.name || '项目'}-${versionLabel}-报价单-${exportedAt.getTime()}.xlsx`);
 }
 

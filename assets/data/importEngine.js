@@ -121,7 +121,7 @@ export function detectImportRegions(workbook = {}, { maxHeaderDepth = MAX_HEADER
     const selected = selectHeaderCandidates(candidates);
     if (!selected.length) {
       const fallback = createManualFallbackRegion(sheet);
-      if (fallback) regions.push(fallback);
+      if (fallback) regions.push({ ...fallback, ...(sheet.quoteWorkbook && { quoteWorkbook: sheet.quoteWorkbook }) });
       continue;
     }
     selected.forEach((candidate, index) => {
@@ -138,6 +138,7 @@ export function detectImportRegions(workbook = {}, { maxHeaderDepth = MAX_HEADER
       regions.push({
         id: regionId,
         sheetName: sheet.name || '',
+        ...(sheet.quoteWorkbook && { quoteWorkbook: sheet.quoteWorkbook }),
         hidden: Boolean(sheet.hidden),
         matrix,
         rowOffset,
