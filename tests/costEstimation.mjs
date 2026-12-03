@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { exportCostEstimateExcel } from '../assets/data/excel.js?v=6.15';
 import {
   calculateCostAmount,
   calculateControlPriceDiscount,
@@ -214,4 +216,21 @@ export async function testCostEstimationPersistence() {
   await assert.rejects(() => costEstimationService.updateLine('cost-line-1', { costUnitPrice: 70 }), /只读状态/);
   globalThis.window = previousWindow;
   globalThis.localStorage = previousLocalStorage;
+}
+
+export async function testCostWorkbookMatchesCurrentQuantity() {
+  const xlsx = createRequire(import.meta.url)('../assets/vendor/xlsx/xlsx.full.min.js');
+  const previousXlsx = globalThis.XLSX;
+  let exported;
+  globalThis.XLSX = { ...xlsx, writeFile: book => { exported = book; } };
+  try {
+    const lines = [{ name: '泵', qty: 3, factor: 1, amount: 2400, costUnitPrice: 600, costAmount: 1200 }];
+    await exportCostEstimateExcel({ name: '泵站' }, lines, summarizeCostEstimate(lines));
+    const summary = xlsx.utils.sheet_to_json(exported.Sheets['测算汇总'], { header: 1 });
+    const detail = xlsx.utils.sheet_to_json(exported.Sheets['清单覆价明细'], { header: 1 });
+    assert.equal(summary.find(row => row[0] === '直接成本')[1], 1800);
+    assert.deepEqual(detail[1].slice(8, 11), [600, 1800, 0.75]);
+  } finally {
+    globalThis.XLSX = previousXlsx;
+  }
 }

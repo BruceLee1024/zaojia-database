@@ -20,6 +20,7 @@ import { createLegacyJsonBackup, createZipBackup, restoreLegacyJsonBackup, resto
 import { quotaService } from '../assets/services/quotaService.js?v=6.15';
 import { quotaEditValues } from '../assets/utils/quotaEditing.js?v=6.15';
 import { boqService } from '../assets/services/boqService.js?v=6.15';
+import { costEstimationService, hasCostPrice } from '../assets/services/costEstimationService.js?v=6.15';
 import { boqLibraryService } from '../assets/services/boqLibraryService.js?v=6.15';
 import { suggestBoqDraft, suggestMissingPrices } from '../assets/services/aiAssistService.js?v=6.15';
 import { tryLocalCommand } from '../assets/ai/localCommands.js?v=6.15';
@@ -791,14 +792,187 @@ async function standardBoqExcelPreservesEverySnapshot() {
   assert.equal((await previewFile(xlsxFile(damaged),'boq_library')).rows[0].issues[0].code, 'invalid_quota_snapshot');
 }
 
+function lineCostInputs(line) {
+  return {
+    code: line.code,
+    unit: line.unit,
+    qty: line.qty,
+    unitPrice: hasCostPrice(line) ? Number(line.costUnitPrice) : null,
+    source: line.costSource || '',
+    reference: line.costSourceRef || null,
+    note: line.costNote || '',
+    reviewStatus: line.costReviewStatus || '',
+    included: line.costIncluded !== false,
+  };
+}
+
+async function costVersionsRestoreHistoricalInputsAndRecoverWorkingDraft() {
+  const projectId = 'cost-version-project';
+  const historyId = 'cost-history-project';
+  const pricing = { currency: 'CNY', pricingRegion: { province: '江苏' } };
+  await projectRepo.replaceAll([
+    { id: projectId, name: '设备成本测算', ...pricing },
+    { id: historyId, name: '设备历史成本', status: 'archived', ...pricing },
+  ]);
+  const pump = await resourceService.save({ name: '提升泵', unit: '台', resourceType: 'equipment' });
+  const price = await resourcePriceService.save({
+    resourceId: pump.id, sourceType: 'supplier_quote', priceBasis: 'delivered', unitPrice: 600,
+    currency: pricing.currency, region: pricing.pricingRegion, priceDate: '2000-01-01',
+  });
+  await boqRepo.replaceAll([
+    { id: 'pump', projectId, code: 'EQ01', name: '提升泵', unit: '台', qty: 2, factor: 1, unitPrice: 1000, amount: 2000 },
+    { id: 'zero', projectId, code: 'EQ02', name: '随设备提供的配件', unit: '项', qty: 1, factor: 1, unitPrice: 100, amount: 100 },
+    { id: 'spare', projectId, code: 'EQ03', name: '备用电机', unit: '台', qty: 1, factor: 1, unitPrice: 250, amount: 250 },
+    { id: 'pump-quote-b', projectId: historyId, code: 'EQ01', name: '提升泵', unit: '台', costUnitPrice: 700 },
+  ]);
+  await costEstimationService.updateLine('pump', {
+    costUnitPrice: 600,
+    costSource: 'resource',
+    costSourceRef: { id: `resource:${price.id}`, sourceId: price.id, type: 'resource', label: '提升泵厂家报价', unitPrice: 600 },
+    costReviewStatus: 'reviewed',
+    costNote: '按第一轮厂家报价覆价',
+  });
+  await costEstimationService.updateLine('zero', { costUnitPrice: 0, costSource: 'manual', costIncluded: false });
+  await costEstimationService.updateSettings(projectId, {
+    taxRate: 10, measureRate: 5, targetProfitRate: 12, riskCostRatio: 86, quoteFactorRate: 75,
+    provisionalAmount: 30, otherAmount: 20, recoveryAmount: 10,
+  });
+  const historical = await costEstimationService.load(projectId);
+  assert.equal(historical.summary.directCost, 1200);
+  assert.equal(historical.summary.totalCost, 1430);
+  const version = await versionService.createFromCurrent(projectId, { name: '首次核价' });
+  assert.equal(version.lines[0].costAmount, 1200);
+
+  await boqService.update('pump', { qty: 3 });
+  assert.equal((await costEstimationService.load(projectId)).summary.directCost, 1800);
+  await costEstimationService.updateLine('pump', {
+    costUnitPrice: 700,
+    costSource: 'history',
+    costSourceRef: { id: 'history:pump-quote-b', sourceId: 'pump-quote-b', type: 'history', label: '历史项目提升泵', unitPrice: 700 },
+    costReviewStatus: 'pending',
+    costNote: '第二轮依据待复核',
+  });
+  await costEstimationService.updateLine('zero', { costIncluded: true });
+  await costEstimationService.updateLine('spare', { costUnitPrice: 100, costSource: 'manual' });
+  await costEstimationService.updateSettings(projectId, {
+    taxRate: 6, measureRate: 3, targetProfitRate: 9, riskCostRatio: 94, quoteFactorRate: 77, otherAmount: 5,
+  });
+  const draft = await costEstimationService.load(projectId);
+  assert.equal(draft.summary.directCost, 2200);
+
+  const result = await versionService.restore(version.id);
+  const restored = await costEstimationService.load(projectId);
+  assert.deepEqual(restored.lines.map(lineCostInputs), historical.lines.map(lineCostInputs), '恢复当时的覆价、依据、复核状态和纳入范围');
+  assert.deepEqual(restored.settings, historical.settings, '恢复当时的取费与利润设置');
+  assert.deepEqual(restored.summary, historical.summary, '按保存版本时的工程量和取费口径复算');
+  assert.equal(result.backup.backupOfRestoreId, version.id);
+  assert.equal(result.backup.lines[0].costAmount, 2100);
+  assert.ok(await versionService.get(result.backup.id), '自动备份可从版本记录中读取');
+
+  await versionService.restore(result.backup.id);
+  const recovered = await costEstimationService.load(projectId);
+  assert.deepEqual(recovered.lines.map(lineCostInputs), draft.lines.map(lineCostInputs));
+  assert.deepEqual(recovered.settings, draft.settings);
+  assert.deepEqual(recovered.summary, draft.summary);
+}
+
+async function legacyVersionsOnlyCarryConfirmedLineCosts() {
+  const projectId = 'legacy-cost-project';
+  const line = (id, code, name, unit, extra = {}) => ({ id, code, name, unit, projectId, qty: 2, factor: 1, unitPrice: 1000, amount: 2000, ...extra });
+  const gateValve = id => line(id, 'C', '闸阀', '个', { feature: 'DN100 法兰连接' });
+  const liner = (id, unit, sourceUnitName) => line(id, 'F', '衬板', unit, { feature: '3 mm', sourceUnitName });
+  const historyId = 'legacy-history-project';
+  const pricing = { currency: 'CNY', pricingRegion: { province: '江苏' } };
+  await projectRepo.replaceAll([
+    { id: projectId, name: '旧报价版本恢复', ...pricing },
+    { id: historyId, name: '旧报价覆价依据', status: 'archived', ...pricing },
+  ]);
+  await versionRepo.upsert({
+    id: 'legacy-version', projectId, name: '无成本快照的历史报价',
+    lines: [
+      line('same', 'A', '提升泵', '台'),
+      line('changed-unit', 'B', '鼓风机', '台'),
+      gateValve('older-duplicate'),
+      line('deleted-from-draft', 'D', '流量计', '套'),
+      liner('older-liner', 'm²', '泵房'),
+    ],
+  });
+  const present = [
+    line('same', 'A', '提升泵', '台', { qty: 3, amount: 3000 }),
+    line('changed-unit', 'B', '鼓风机', '100台'),
+    gateValve('copy-one'),
+    gateValve('copy-two'),
+    line('draft-only', 'E', '投药泵', '台'),
+    liner('current-liner', '平方米', '泵房'),
+    liner('other-liner', '平方米', '进水井'),
+  ];
+  const history = present.map((row, index) => ({
+    ...row, id: `historical-${row.id}`, projectId: historyId, costUnitPrice: 600 + index * 100,
+  }));
+  await boqRepo.replaceAll([...present, ...history]);
+  for (const [index, row] of present.entries()) {
+    await costEstimationService.updateLine(row.id, {
+      costUnitPrice: 600 + index * 100,
+      costSource: 'history',
+      costSourceRef: { id: `history:${history[index].id}`, sourceId: history[index].id, type: 'history', label: `历史成本 ${row.name}`, unitPrice: 600 + index * 100 },
+      costReviewStatus: 'reviewed',
+      costNote: `当前工作稿 ${row.id}`,
+    });
+  }
+  await costEstimationService.updateSettings(projectId, { taxRate: 0, measureRate: 6 });
+  const draft = await costEstimationService.load(projectId);
+
+  const result = await versionService.restore('legacy-version');
+  const restored = await costEstimationService.load(projectId);
+  const [confirmed, differentUnit, duplicate, noMatch, sameScope] = restored.lines;
+  const unconfirmed = [differentUnit, duplicate, noMatch];
+  assert.deepEqual(lineCostInputs(confirmed), { ...lineCostInputs(draft.lines[0]), qty: 2 }, '只能把现行成本沿用到身份与单位均确认的清单');
+  assert.deepEqual(lineCostInputs(sameScope), { ...lineCostInputs(draft.lines[5]), unit: 'm²' }, '行 ID 已变更时，只沿用在两边都唯一且单位同口径的清单成本');
+  assert.deepEqual(unconfirmed.map(row => [row.code, row.unit, hasCostPrice(row)]), [['B', '台', false], ['C', '个', false], ['D', '套', false]]);
+  assert.ok(unconfirmed.every(row => !row.costSourceRef && !row.costReviewStatus));
+  assert.deepEqual(restored.settings, draft.settings, '旧版本沿用恢复时的取费设置');
+  assert.equal(restored.summary.directCost, 3400);
+
+  await versionService.restore(result.backup.id);
+  const recovered = await costEstimationService.load(projectId);
+  assert.deepEqual(recovered.lines.map(lineCostInputs), draft.lines.map(lineCostInputs), '单位变化、身份歧义和工作稿独有清单的成本仍可从备份恢复');
+  assert.deepEqual(recovered.settings, draft.settings);
+  assert.deepEqual(recovered.summary, draft.summary);
+}
+
+async function costVersionBackupRetainsFeesWithNoCurrentRows() {
+  const projectId = 'cost-fees-only';
+  await projectRepo.upsert({ id: projectId, name: '清单为空的取费工作稿' });
+  await boqRepo.upsert({ id: 'pump', projectId, name: '提升泵', unit: '台', qty: 1, factor: 1, unitPrice: 1000, amount: 1000 });
+  const originalSettings = (await costEstimationService.load(projectId)).settings;
+  const version = await versionService.createFromCurrent(projectId);
+  await boqService.remove('pump');
+  const draftSettings = await costEstimationService.updateSettings(projectId, { taxRate: 13, measureRate: 0, provisionalAmount: 35 });
+
+  const result = await versionService.restore(version.id);
+  assert.ok(result.backup, '只有取费参数的工作稿也需要恢复前备份');
+  assert.equal(result.backup.lineCount, 0);
+  assert.deepEqual((await costEstimationService.load(projectId)).settings, originalSettings, '保存时使用的默认取费同样可恢复');
+
+  await versionService.restore(result.backup.id);
+  const recovered = await costEstimationService.load(projectId);
+  assert.deepEqual(recovered.lines, []);
+  assert.deepEqual(recovered.settings, draftSettings);
+  assert.equal(recovered.summary.totalCost, 39.55);
+}
+
 async function interruptedVersionRestoreKeepsWorkingDraft() {
   await projectRepo.upsert({ id:'p', name:'检测工程' });
   await quotaRepo.upsert({ id:'q', name:'整项检测', unit:'项', priceTotal:100 });
   const template = await boqLibraryService.save({ name:'池壁检测', unit:'m²', defaultQty:3,
     quotaRelations:[{ quotaItemId:'q', quantityBasis:'total', quantityValue:1 }] });
   const line = await boqLibraryService.applyToProject(template.id,'p');
+  await costEstimationService.updateLine(line.id, { costUnitPrice: 20, costSource: 'manual', costReviewStatus: 'reviewed' });
+  await costEstimationService.updateSettings('p', { taxRate: 6 });
   const version = await versionService.createFromCurrent('p');
   await boqService.update(line.id, { factor:1.5 });
+  await costEstimationService.updateLine(line.id, { costUnitPrice: 30, costReviewStatus: 'pending' });
+  await costEstimationService.updateSettings('p', { taxRate: 9 });
   const repos = [boqRepo, projectBoqQuotaRelationRepo, projectRepo, versionRepo, dataCandidateRepo, dataFactRepo, dataQualityReportRepo, dataJobRepo];
   const state = () => Promise.all(repos.map(repo => repo.all()));
   const before = await state();
@@ -819,6 +993,7 @@ async function interruptedVersionRestoreKeepsWorkingDraft() {
   assert.deepEqual([restored.totalCost,restored.backup.totalCost], [100,150]);
   const [updated] = await boqRepo.byProject('p');
   assert.notEqual(updated.id,line.id);
+  assert.deepEqual([updated.costUnitPrice, updated.costReviewStatus, (await projectRepo.findById('p')).costSettings.taxRate], [20, 'reviewed', 6]);
   assert.equal((await projectBoqQuotaRelationRepo.byBoqLine(updated.id)).length,1);
   assert.equal((await boqService.update(updated.id,{qty:4})).amount,100);
 }
@@ -880,6 +1055,7 @@ async function resourceCopiesAndBackups() {
 const regressionCases = {
   quotaExcelAndPriceTrace, quotaReplacementsAndLineReferences, quotaUnitAndCurrencyAcrossEntryPoints, bundleVariantsAndPriceOnlySync,
   bundleKeepsExplicitTotalWithoutParentQuantity, standardBoqExcelPreservesEverySnapshot, interruptedVersionRestoreKeepsWorkingDraft, resourceCopiesAndBackups,
+  costVersionsRestoreHistoricalInputsAndRecoverWorkingDraft, legacyVersionsOnlyCarryConfirmedLineCosts, costVersionBackupRetainsFeesWithNoCurrentRows,
   amountLineageAndVersions, quotaIdentitiesAndImpact, quotaEditionsAndRegions, strictImportedPricesAndCurrency, durableQuotaImportChoices,
   concurrentQuotaEdits, concurrentStandardBoqEdits, receiptsAndRecovery, rollbackAndUncertainty,
   ambiguousBundleKeepsExistingRelations, resourceTransactionFailure,

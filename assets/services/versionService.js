@@ -1,6 +1,8 @@
 // 报价版本服务：当前清单的不可变快照、恢复与对比
-import { boqRepo, projectBoqQuotaRelationRepo, projectRepo, versionRepo } from '../data/repository.js?v=6.15';
-import { lineMissingPrice } from '../utils/quotaPricing.js?v=6.15';
+import { versionRepo } from '../data/repository.js?v=6.15';
+import { lineMissingPrice, parseQuotaUnit, unitKey } from '../utils/quotaPricing.js?v=6.15';
+import { calculateCostAmount, hasCostPrice, normalizeCostSettings } from './costEstimationService.js?v=6.15';
+import { indexIdentities } from './importIdentity.js?v=6.15';
 import { uid } from '../utils/dom.js?v=6.15';
 import { normalizeCurrency } from '../utils/currency.js?v=6.15';
 import { storedLineAmount } from '../utils/costing.js?v=6.15';
@@ -26,18 +28,27 @@ const LINE_FIELDS = [
   'sourceCurrency',
 ];
 
+const COST_LINE_FIELDS = [
+  'costUnitPrice', 'costSource', 'costSourceRef', 'costNote', 'costIncluded', 'costReviewStatus', 'costUpdatedAt',
+];
+
+export function hasCostSnapshot(version) {
+  return version.costSettings != null && typeof version.costSettings === 'object' && !Array.isArray(version.costSettings);
+}
+
 export const versionService = {
-  async createFromCurrent(projectId, { name, note = '', correctsVersionId = '' } = {}) {
+  async createFromCurrent(projectId, { name, note = '', correctsVersionId = '', repos } = {}) {
+    if (!repos) return transactRecords(workspace => this.createFromCurrent(projectId, { name, note, correctsVersionId, repos: workspace }));
     const [project, lines, quotaRelations] = await Promise.all([
-      projectRepo.findById(projectId),
-      boqRepo.byProject(projectId),
-      projectBoqQuotaRelationRepo.byProject(projectId),
+      repos.projectRepo.findById(projectId),
+      repos.boqRepo.byProject(projectId),
+      repos.projectBoqQuotaRelationRepo.byProject(projectId),
     ]);
     if (!project) throw new Error('项目不存在');
     let original;
     if (correctsVersionId) {
       assertProjectEditable(project);
-      original = await versionRepo.findById(correctsVersionId);
+      original = await repos.versionRepo.findById(correctsVersionId);
       if (!original || original.projectId !== projectId) throw new Error('待校正的原版本不属于当前项目');
       if (!String(note).trim()) throw new Error('请记录校正所依据的表格或行号');
     }
@@ -56,10 +67,12 @@ export const versionService = {
       currency: normalizeCurrency(project.currency),
       lineCount: snapshotLines.length,
       missingPriceCount: snapshotLines.filter(line => lineMissingPrice(line)).length,
+      costSettings: normalizeCostSettings(project.costSettings ?? {}),
+      costUpdatedAt: project.costUpdatedAt || '',
       lines: snapshotLines,
     };
-    await versionRepo.upsert(version);
-    await dataEngineService.ingestVersion(version.id);
+    await repos.versionRepo.upsert(version);
+    await dataEngineService.ingestVersion(version.id, repos);
     return version;
   },
 
@@ -84,7 +97,7 @@ export const versionService = {
       const currentLines = allLines.filter(line => line.projectId === version.projectId);
       const removedIds = new Set(currentLines.map(line => line.id));
       let backup = null;
-      if (currentLines.length) {
+      if (currentLines.length || project.costSettings) {
         backup = {
           id: uid(),
           projectId: version.projectId,
@@ -97,20 +110,26 @@ export const versionService = {
           lineCount: currentLines.length,
           missingPriceCount: currentLines.filter(line => lineMissingPrice(line)).length,
           backupOfRestoreId: version.id,
+          costSettings: normalizeCostSettings(project.costSettings ?? {}),
+          costUpdatedAt: project.costUpdatedAt || '',
           lines: currentLines.map(line => snapshotLine(line, allQuotaRelations.filter(relation => relation.projectBoqLineId === line.id))),
         };
         await repos.versionRepo.upsert(backup);
         await dataEngineService.ingestVersion(backup.id, repos);
       }
+      const versionLines = version.lines || [];
+      const hasSavedCosts = hasCostSnapshot(version);
+      const legacyMatches = hasSavedCosts ? null : matchLegacyCostLines(versionLines, currentLines);
       const restoredQuotaRelations = [];
-      const restoreRows = (version.lines || []).map(source => ({ source, id: uid() }));
+      const restoreRows = versionLines.map(source => ({ source, id: uid() }));
       const restoredIds = new Map(restoreRows.map(({ source, id }) => [source.id, id]));
       const restored = restoreRows.map(({ source, id }) => {
         (source.quotaRelations || []).forEach((relation, index) => restoredQuotaRelations.push({
           ...cloneValue(relation), id: uid(), projectId: version.projectId, projectBoqLineId: id,
           sortOrder: Number.isFinite(Number(relation.sortOrder)) ? Number(relation.sortOrder) : index,
         }));
-        const line = { ...snapshotLine(source), id, restoredFromVersionId: version.id, projectId: version.projectId, priceMissing: lineMissingPrice(source) };
+        const costLine = hasSavedCosts ? source : legacyMatches.get(source) ?? null;
+        const line = { ...snapshotLine(source, undefined, costLine), id, restoredFromVersionId: version.id, projectId: version.projectId, priceMissing: lineMissingPrice(source) };
         delete line.quotaRelations;
         if (restoredIds.has(line.linkedEquipmentLineId)) line.linkedEquipmentLineId = restoredIds.get(line.linkedEquipmentLineId);
         return line;
@@ -127,7 +146,13 @@ export const versionService = {
       const remainingCandidates = candidates.filter(record => !removedIds.has(record.lineId));
       if (remainingCandidates.length !== candidates.length) await repos.dataCandidateRepo.replaceAll(remainingCandidates);
       const total = restored.reduce((sum, line) => sum + storedLineAmount(line), 0);
-      await repos.projectRepo.update(version.projectId, { totalCost: total });
+      await repos.projectRepo.update(version.projectId, {
+        totalCost: total,
+        ...(hasSavedCosts && {
+          costSettings: normalizeCostSettings(version.costSettings),
+          costUpdatedAt: version.costUpdatedAt || '',
+        }),
+      });
       return { version, backup, restoredCount: restored.length, totalCost: total };
     });
   },
@@ -204,7 +229,7 @@ export function lineKey(line) {
   return line.quotaItemId || (line.resourceItemId ? `resource:${line.resourceItemId}` : '') || [line.code, line.name, line.feature, line.unit].map(v => v || '').join('|');
 }
 
-function snapshotLine(line, quotaRelations = line.quotaRelations || []) {
+function snapshotLine(line, quotaRelations = line.quotaRelations || [], costLine = line) {
   const copy = {};
   LINE_FIELDS.forEach(field => {
     const value = line[field] ?? (field === 'factor' ? 1 : '');
@@ -219,7 +244,55 @@ function snapshotLine(line, quotaRelations = line.quotaRelations || []) {
   copy.structureGroup = copy.structureGroup || groupForLine(copy);
   copy.quotaRelations = cloneValue(quotaRelations);
   copy.id = line.id || uid();
+  if (costLine) {
+    for (const field of COST_LINE_FIELDS) {
+      if (Object.hasOwn(costLine, field)) copy[field] = cloneValue(costLine[field]);
+    }
+    if (hasCostPrice(copy)) copy.costAmount = calculateCostAmount(copy);
+  }
   return copy;
+}
+
+function matchLegacyCostLines(versionLines, currentLines) {
+  const versionById = indexIdentities(versionLines, line => line.id);
+  const currentById = indexIdentities(currentLines, line => line.id);
+  const versionByIdentity = indexIdentities(versionLines, legacyLineIdentity);
+  const currentByIdentity = indexIdentities(currentLines, legacyLineIdentity);
+  const matches = new Map();
+  for (const line of versionLines) {
+    const unit = costUnitIdentity(line.unit);
+    if (!unit) continue;
+    const originals = line.id && currentById.get(line.id);
+    if (originals) {
+      if (originals.length === 1 && versionById.get(line.id).length === 1 && unit === costUnitIdentity(originals[0].unit)) {
+        matches.set(line, originals[0]);
+      }
+      continue;
+    }
+    const identity = legacyLineIdentity(line);
+    if (!identity || versionByIdentity.get(identity).length !== 1) continue;
+    const candidates = currentByIdentity.get(identity);
+    // An existing ID takes precedence even if its unit has since changed.
+    if (candidates?.length === 1 && !versionById.has(candidates[0].id)) matches.set(line, candidates[0]);
+  }
+  return matches;
+}
+
+function legacyLineIdentity(line) {
+  const text = value => String(value ?? '').trim();
+  const code = text(line.code);
+  const name = text(line.name);
+  const unit = costUnitIdentity(line.unit);
+  if (!code || !name || !unit) return '';
+  const sectionPath = Array.isArray(line.sourceSectionPath) ? line.sourceSectionPath.map(text) : [];
+  return JSON.stringify([code, name, text(line.feature), unit, text(line.lineType), text(line.sourceSheetName),
+    text(line.sourceUnitName), text(line.sourceSectionCode), text(line.sourceSectionName), sectionPath]);
+}
+
+function costUnitIdentity(unit) {
+  const { unitBase, normalizedUnit } = parseQuotaUnit(unit);
+  const key = unitKey(normalizedUnit);
+  return key && Number.isFinite(unitBase) && unitBase > 0 ? JSON.stringify([unitBase, key]) : '';
 }
 
 function cloneValue(value) {
