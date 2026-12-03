@@ -286,12 +286,7 @@ export async function render(workspace = document.getElementById('workspace')) {
     filteredBoq.forEach(b => e.target.checked ? boqState.selectedIds.add(b.id) : boqState.selectedIds.delete(b.id));
     render();
   });
-  document.getElementById('btnExp').onclick = async () => {
-    const fresh = await projectRepo.findById(proj.id);
-    const lines = await boqService.listByProject(proj.id);
-    await exportBOQExcel(fresh, lines);
-    toast('已导出 Excel 报价单', 'success');
-  };
+  document.getElementById('btnExp').onclick = () => openQuoteExport(proj.id);
 
   const mobileList = document.getElementById('boqMobileList');
   mobileList.innerHTML = pageRows.map((b, i) => boqMobileCard(b, pageStart + i + 1)).join('') || `<div class="px-5 py-12 text-center text-sm text-slate-400">${boq.length ? '当前筛选没有结果，请清除筛选后重试。' : '暂无清单数据，可使用上方“添加清单”开始编制。'}</div>`;
@@ -1701,6 +1696,50 @@ function showVersionDiff(diff, projectId) {
   `);
   document.getElementById('ver_diff_back').onclick = () => manageVersions(projectId);
   document.getElementById('ver_diff_export').onclick = () => exportDiffReport(diff);
+}
+
+async function openQuoteExport(projectId) {
+  const [project, versions] = await Promise.all([projectRepo.findById(projectId), versionService.listByProject(projectId)]);
+  if (!project) return toast('项目不存在', 'error');
+  openModal('导出报价单', `
+    <form id="quoteExportForm" class="space-y-2 text-sm">
+      <label for="quoteExportVersion" class="block font-medium text-slate-800">报价来源</label>
+      <select id="quoteExportVersion" name="versionId" class="h-10 w-full rounded border border-slate-300 bg-white px-2">
+        <option value="">当前工作稿</option>
+        ${versions.map(version => `<option value="${esc(version.id)}" ${version.id === project.archivedSnapshotVersionId ? 'selected' : ''}>${esc(version.name)} · ${esc(formatTime(version.createdAt))}</option>`).join('')}
+      </select>
+    </form>
+  `, `
+    <button type="button" id="quoteExportCancel" class="rounded border px-3 py-1.5 text-sm">取消</button>
+    <button type="submit" form="quoteExportForm" id="quoteExportSubmit" class="brand-bg rounded px-3 py-1.5 text-sm text-white">导出 Excel</button>
+  `);
+  document.getElementById('quoteExportCancel').onclick = closeModal;
+  document.getElementById('quoteExportForm').onsubmit = async event => {
+    event.preventDefault();
+    const button = document.getElementById('quoteExportSubmit');
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const versionId = document.getElementById('quoteExportVersion').value;
+      if (versionId) {
+        const version = await versionService.get(versionId);
+        if (!version || version.projectId !== projectId) throw new Error('报价版本已变更，请重新选择');
+        await exportBOQExcel(project, [], { version });
+      } else {
+        const [fresh, lines, quotaRelations] = await Promise.all([
+          projectRepo.findById(projectId), boqService.listByProject(projectId), projectBoqQuotaRelationRepo.byProject(projectId),
+        ]);
+        if (!fresh) throw new Error('项目不存在');
+        await exportBOQExcel(fresh, lines, { quotaRelations });
+      }
+      closeModal();
+      toast('已导出 Excel 报价单', 'success');
+    } catch (error) {
+      toast(error.message || '导出报价单失败', 'error');
+    } finally {
+      button.disabled = false;
+    }
+  };
 }
 
 async function showQuoteAudit(projectId) {

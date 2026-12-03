@@ -9,6 +9,10 @@ import { groupForLine } from './boqService.js?v=6.15';
 import { assertProjectEditable } from './projectLockService.js?v=6.15';
 import { transactRecords } from '../data/importRepository.js?v=6.15';
 
+const QUOTE_PROJECT_FIELDS = [
+  'name', 'code', 'type', 'scale', 'dailyCapacity', 'area', 'region', 'pricingRegion', 'pricingDate', 'priceYear', 'stage',
+];
+
 const LINE_FIELDS = [
   'quotaItemId', 'code', 'name', 'feature', 'unit', 'qty', 'factor', 'unitPrice', 'amount', 'priceMissing', 'structureGroup',
   'laborAmount', 'machineAmount', 'provisionalAmount',
@@ -46,6 +50,7 @@ export const versionService = {
       projectId,
       name: (name || '').trim() || defaultVersionName(),
       note: (note || '').trim(),
+      projectSnapshot: snapshotQuoteProject(project),
       createdAt: new Date().toISOString(),
       totalCost,
       currency: normalizeCurrency(project.currency),
@@ -83,6 +88,7 @@ export const versionService = {
         backup = {
           id: uid(),
           projectId: version.projectId,
+          projectSnapshot: snapshotQuoteProject(project),
           name: `恢复前备份 ${defaultVersionName().replace('报价版本 ', '')}`,
           note: `恢复「${version.name}」前自动生成，避免误覆盖工作稿。`,
           createdAt: new Date().toISOString(),
@@ -279,4 +285,8 @@ function groupLabel(id) {
 
 function formatMoney(value) {
   return `¥${Number(value || 0).toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`;
+}
+
+function snapshotQuoteProject(project) {
+  return Object.fromEntries(QUOTE_PROJECT_FIELDS.map(field => [field, cloneValue(project[field] ?? '')]));
 }

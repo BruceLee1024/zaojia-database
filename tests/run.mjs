@@ -5,7 +5,7 @@ import { testResourceHealth } from './resourceHealth.mjs';
 import { runImportWorkflowRegressions } from './importWorkflowRegressions.mjs';
 import { calculateAmount, hasMissingPrice } from '../assets/utils/costing.js?v=6.15';
 import { formatCurrency, normalizeCurrency, sumByCurrency } from '../assets/utils/currency.js?v=6.15';
-import { buildQuotaExportRows, decodeCsvBuffer, detectCombinedNameFeatureMeta, detectRowKind, exportImportTemplate, parseImportFile, QUOTA_EXPORT_HEADERS, quotaExportRows, rowToBOQ, rowToQuotaItem, rowsFromSheetMatrix, summarizeSheetMatrices } from '../assets/data/excel.js?v=6.15';
+import { buildQuotaExportRows, decodeCsvBuffer, detectCombinedNameFeatureMeta, detectRowKind, exportBOQExcel, exportImportTemplate, parseImportFile, QUOTA_EXPORT_HEADERS, quotaExportRows, rowToBOQ, rowToQuotaItem, rowsFromSheetMatrix, summarizeSheetMatrices } from '../assets/data/excel.js?v=6.15';
 import { buildHeaderTree, classifyImportRow, detectImportRegions, expandMergedHeaderGrid } from '../assets/data/importEngine.js?v=6.15';
 import { applyMappingTemplate, buildImportColumnMapping, buildImportMapping, matchMappingTemplate, resolveImportPricing } from '../assets/services/importMappingService.js?v=6.15';
 import { getImportSchema, normalizeImportDate, normalizeImportNumber } from '../assets/services/importSchemaService.js?v=6.15';
@@ -992,6 +992,7 @@ testIconSystem();
 testWorkbookSummariesForAiImport();
 await testLocalFolderJsonStorage();
 await testVersions();
+await testQuoteWorkbookTrace();
 await testArchiveEligibility();
 await testDataEngine();
 await testUnifiedImportReportCounts();
@@ -1160,6 +1161,80 @@ async function testLocalFolderJsonStorage() {
   assert.equal(manifest.stores.projects.file, 'stores/projects.json');
   const backupsDir = await root.getDirectoryHandle('backups');
   assert.equal([...backupsDir.files.keys()].some(name => name.startsWith('test-') && name.endsWith('.json')), true);
+}
+
+async function testQuoteWorkbookTrace() {
+  const memory = new Map();
+  const originalWriteFile = XLSX.writeFile;
+  const previousWindow = globalThis.window;
+  let exported;
+  globalThis.window = { idbKeyval: { get: async key => memory.get(key), set: async (key, value) => memory.set(key, value) } };
+  XLSX.writeFile = workbook => { exported = workbook; };
+  try {
+    const { projectRepo, boqRepo, projectBoqQuotaRelationRepo } = await import('../assets/data/repository.js?v=6.15');
+    const { versionService } = await import('../assets/services/versionService.js?v=6.15');
+    const project = { id: 'bid', name: '泵站投标', currency: 'USD', stage: '投标报价', priceYear: '2025' };
+    await projectRepo.replaceAll([project, { id: 'usd', name: '美元接收项目', currency: 'USD' }, { id: 'cny', name: '人民币接收项目', currency: 'CNY' }]);
+    await boqRepo.replaceAll([
+      { id: 'a1', projectId: 'bid', code: '01', name: '设备', qty: 2, unit: '台', unitPrice: 50, amount: 90,
+        sourceUnitName: '泵房', sourceSectionCode: 'A', sourceSectionName: '安装', sourceName: '泵站询价.xlsx',
+        sourceSheetName: '设备', sourceRowNumbers: [4, 5], batchId: 'batch-a', amountRule: 'sourceAmount', sourceAmount: 90,
+        costUnitPrice: 12345, costNote: '内部成本依据' },
+      { id: 'b1', projectId: 'bid', code: '02', name: '基础', qty: 1, unit: '项', unitPrice: 60, amount: 60,
+        sourceUnitName: '配电房', sourceSectionCode: 'A', sourceSectionName: '安装' },
+      { id: 'a2', projectId: 'bid', code: '03', name: '支架', qty: 1, unit: '项', unitPrice: 50, amount: 50,
+        sourceUnitName: '泵房', sourceSectionCode: 'A', sourceSectionName: '安装' },
+    ]);
+    await projectBoqQuotaRelationRepo.replaceAll([{
+      id: 'r1', projectId: 'bid', projectBoqLineId: 'a2', quotaItemId: 'quota-01',
+      quotaSnapshot: { code: 'Q01', name: '成品支架', edition: '2025 版' },
+    }]);
+    const submitted = await versionService.createFromCurrent('bid', { name: '投标送审版' });
+    await projectRepo.update('bid', { name: '泵站改造', stage: '结算参考', priceYear: '2026' });
+    await boqRepo.update('a1', { amount: 110, sourceAmount: 110 });
+    const revised = await versionService.createFromCurrent('bid', { name: '结算核对版' });
+    const current = await projectRepo.findById('bid');
+    for (const [version, expectedName, expectedTotal] of [
+      [submitted, '泵站投标', 200], [revised, '泵站改造', 220],
+    ]) {
+      await exportBOQExcel(current, [], { version });
+      const info = new Map(XLSX.utils.sheet_to_json(exported.Sheets['报价信息'], { header: 1 }));
+      assert.equal(info.get('项目名称'), expectedName);
+      assert.equal(info.get('版本编号'), version.id);
+      assert.equal(info.get('报价币种'), 'USD');
+      assert.equal(info.get('报价合计'), expectedTotal);
+    }
+
+    await exportBOQExcel(current, [], { version: submitted });
+    const rows = XLSX.utils.sheet_to_json(exported.Sheets['工程量清单'], { header: 1 });
+    assert.deepEqual(Array.from(rows.filter(row => row[2] === '分部小计'), row => row[7]), [140, 60]);
+    const device = rows.find(row => row[2] === '设备');
+    assert.deepEqual(Array.from(device).slice(7, 15), [90, 'USD', '泵房', '泵站询价.xlsx', '设备', '4、5', 'batch-a', '采用原表合价']);
+    assert.match(rows.find(row => row[2] === '支架')[14], /Q01.*2025 版/);
+    assert.equal(JSON.stringify(exported).includes('内部成本依据'), false);
+    assert.equal(rows.flat().includes(12345), false);
+
+    const bytes = new Uint8Array(XLSX.write(exported, { type: 'array', bookType: 'xlsx' }));
+    const file = await parseImportFile(new File([bytes], '报价.xlsx'));
+    const regions = detectImportRegions(file, { schema: getImportSchema('project_boq') });
+    const preview = analyzeImport(regions, { amountRule: 'sourceAmount' });
+    assert.equal(preview.counts.valid, 3);
+    assert.deepEqual(preview.rows.map(row => row.data.sourceCurrency), ['USD', 'USD', 'USD']);
+    const applied = await commitImport(preview, { projectId: 'usd' });
+    assert.equal(applied.counts.committed, 3);
+    assert.equal((await projectRepo.findById('usd')).totalCost, 200);
+    const rejected = await commitImport(preview, { projectId: 'cny' });
+    assert.equal(rejected.counts.committed, 0);
+    assert.ok(rejected.rows.every(row => row.issues.some(issue => issue.code === 'boq_currency_mismatch')));
+
+    await exportBOQExcel(current, await boqRepo.byProject('bid'));
+    const draftInfo = new Map(XLSX.utils.sheet_to_json(exported.Sheets['报价信息'], { header: 1 }));
+    assert.equal(draftInfo.get('报价版本'), '当前工作稿');
+    assert.equal(draftInfo.get('报价合计'), 220);
+  } finally {
+    XLSX.writeFile = originalWriteFile;
+    globalThis.window = previousWindow;
+  }
 }
 
 async function testVersions() {
