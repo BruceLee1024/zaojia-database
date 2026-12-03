@@ -1,6 +1,5 @@
 // 视图：我的项目
 import { projectService } from '../services/projectService.js?v=6.15';
-import { indicatorService } from '../services/indicatorService.js?v=6.15';
 import { boqRepo, versionRepo } from '../data/repository.js?v=6.15';
 import { fmt, fmtMoney, esc, openModal, closeModal, toast, scopedDom } from '../utils/dom.js?v=6.15';
 import { lineMissingPrice } from '../utils/quotaPricing.js?v=6.15';
@@ -124,9 +123,13 @@ export async function render(workspace = document.getElementById('workspace')) {
     if (p?.status === 'archived') {
       const reason = prompt('请输入解锁修订原因。解锁后旧案例样本将撤出造价参考：');
       if (reason == null) return;
-      const updated = await projectService.unlockForRevision(p.id, reason);
-      toast(`已解锁修订（第 ${updated.revisionCount || 1} 次），请修改后重新收录。`, 'success');
-      render();
+      try {
+        const updated = await projectService.unlockForRevision(p.id, reason);
+        toast(`已解锁修订（第 ${updated.revisionCount || 1} 次），请修改后重新收录。`, 'success');
+        render();
+      } catch (error) {
+        toast(`解锁失败：${error.message || '请重试'}`, 'error');
+      }
       return;
     }
     if (!confirm('收录后会创建不可变案例快照并锁定项目。确定收录？')) return;
@@ -144,7 +147,7 @@ export async function render(workspace = document.getElementById('workspace')) {
         toast(err.message, 'error');
         return;
       }
-      throw err;
+      toast(`收录失败：${err.message || '请重试'}`, 'error');
     }
   });
   document.querySelectorAll('[data-blocked]').forEach(b => b.onclick = () => {
@@ -587,7 +590,6 @@ function editForm(p, { returnToImporter = false } = {}) {
     }
     try {
       const saved = await projectService.save(obj);
-      if (obj.status === 'archived') await indicatorService.recompute();
       closeModal();
       toast('已保存', 'success');
       if (returnToImporter) await window.__app.go('importer', { mode: 'hub', projectId: saved.id });

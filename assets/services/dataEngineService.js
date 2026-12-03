@@ -14,6 +14,7 @@ import { finiteAmount, storedLineAmount } from '../utils/costing.js?v=6.15';
 import { categoryGuess } from '../utils/stats.js?v=6.15';
 import { indicatorService } from './indicatorService.js?v=6.15';
 import { projectPricingBasis } from '../utils/pricingBasis.js?v=6.15';
+import { transactRecords } from '../data/importRepository.js?v=6.15';
 
 const FORMAL_SOURCES = new Set(['archived_project', 'version']);
 const PIPELINE_STAGES = ['采集', '标准化', '质量检查', '沉淀入库', '指标重建'];
@@ -63,16 +64,18 @@ export const dataEngineService = {
     return { job, facts, report };
   },
 
-  async ingestArchivedProject(projectId, options = {}) {
-    const [project, liveLines, snapshot] = await Promise.all([
-      projectRepo.findById(projectId), boqRepo.byProject(projectId),
-      options.versionId ? versionRepo.findById(options.versionId) : Promise.resolve(null),
-    ]);
+  async ingestArchivedProject(projectId, options = {}, repos) {
+    if (!repos) return transactRecords(workspace => this.ingestArchivedProject(projectId, options, workspace));
+    const project = await repos.projectRepo.findById(projectId);
     if (!project) throw new Error('项目不存在');
-    const versionId = options.versionId || project.archivedSnapshotVersionId || '';
-    const snapshotVersion = snapshot || (versionId ? await versionRepo.findById(versionId) : null);
-    const lines = snapshotVersion?.lines || liveLines;
-    const job = await createJob('ingest_archived_project', { projectId, sourceType: 'archived_project', sourceId: projectId, stages: stageLog(['采集']) });
+    if (project.status !== 'archived') throw new Error('请先收录项目为案例');
+    const requestedVersionId = options.versionId || project.archivedSnapshotVersionId;
+    const snapshot = requestedVersionId ? await repos.versionRepo.findById(requestedVersionId) : null;
+    const snapshotVersion = snapshot?.projectId === projectId ? snapshot : null;
+    if (options.versionId && !snapshotVersion) throw new Error('案例归档版本不存在');
+    const versionId = snapshotVersion?.id || '';
+    const lines = snapshotVersion?.lines || await repos.boqRepo.byProject(projectId);
+    const job = await createJob('ingest_archived_project', { projectId, sourceType: 'archived_project', sourceId: projectId, stages: stageLog(['采集']) }, repos.dataJobRepo);
     const projectSnapshot = {
       ...project,
       lines,
@@ -84,16 +87,16 @@ export const dataEngineService = {
       ...lines.map(line => makeLineFact(line, { sourceType: 'archived_project', sourceId: projectId, projectId, versionId, jobId: job.id })),
       ...categoryFacts(lines, { sourceType: 'archived_project', sourceId: projectId, projectId, versionId, jobId: job.id }),
     ];
-    await touchJobStage(job.id, '标准化');
-    await replaceFacts(facts, 'archived_project', projectId);
-    await touchJobStage(job.id, '沉淀入库');
-    const report = await this.analyzeQuality({ projectId, sourceType: 'archived_project', sourceId: projectId, jobId: job.id, lines, project });
-    await touchJobStage(job.id, '质量检查');
+    await touchJobStage(job.id, '标准化', repos.dataJobRepo);
+    await replaceFacts(facts, 'archived_project', projectId, repos.dataFactRepo);
+    await touchJobStage(job.id, '沉淀入库', repos.dataJobRepo);
+    const report = await this.analyzeQuality({ projectId, sourceType: 'archived_project', sourceId: projectId, versionId, jobId: job.id, lines, project }, repos.dataQualityReportRepo);
+    await touchJobStage(job.id, '质量检查', repos.dataJobRepo);
     if (!options.skipRebuild) {
-      await this.rebuildIndicators({ skipBackfill: true });
-      await touchJobStage(job.id, '指标重建');
+      await this.rebuildIndicators({ skipBackfill: true }, repos);
+      await touchJobStage(job.id, '指标重建', repos.dataJobRepo);
     }
-    await finishJob(job.id, { status: 'success', factCount: facts.length, reportId: report.id, qualityScore: report.qualityScore });
+    await finishJob(job.id, { status: 'success', factCount: facts.length, reportId: report.id, qualityScore: report.qualityScore }, repos.dataJobRepo);
     return { job, facts, report };
   },
 
@@ -154,16 +157,10 @@ export const dataEngineService = {
     return { promoted: facts.length };
   },
 
-  async rebuildIndicators(options = {}) {
-    if (!options.skipBackfill) {
-      const [projects, facts] = await Promise.all([projectRepo.all(), dataFactRepo.all()]);
-      const archived = projects.filter(p => p.status === 'archived');
-      for (const project of archived) {
-        const hasFact = facts.some(f => f.factType === 'project_cost' && f.sourceType === 'archived_project' && f.sourceId === project.id);
-        if (!hasFact) await this.ingestArchivedProject(project.id, { skipRebuild: true });
-      }
-    }
-    return await indicatorService.recompute();
+  async rebuildIndicators(options = {}, repos) {
+    if (!repos) return transactRecords(workspace => this.rebuildIndicators(options, workspace));
+    if (!options.skipBackfill) await this.backfillArchivedProjects({ skipRebuild: true }, repos);
+    return indicatorService.recompute({}, repos);
   },
 
   async runPipeline() {
@@ -178,39 +175,34 @@ export const dataEngineService = {
     return { job, report };
   },
 
-  async backfillArchivedProjects(options = {}) {
-    const [projects, facts] = await Promise.all([projectRepo.all(), dataFactRepo.all()]);
+  async backfillArchivedProjects(options = {}, repos) {
+    if (!repos) return transactRecords(workspace => this.backfillArchivedProjects(options, workspace));
+    const [projects, facts] = await Promise.all([repos.projectRepo.all(), repos.dataFactRepo.all()]);
     const archived = projects.filter(p => p.status === 'archived');
     let count = 0;
     for (const project of archived) {
       const hasFact = facts.some(f => f.factType === 'project_cost' && f.sourceType === 'archived_project' && f.sourceId === project.id);
       if (!hasFact) {
-        await this.ingestArchivedProject(project.id, { skipRebuild: true });
+        await this.ingestArchivedProject(project.id, { skipRebuild: true }, repos);
         count++;
       }
     }
-    if (count && !options.skipRebuild) await this.rebuildIndicators({ skipBackfill: true });
+    if (count && !options.skipRebuild) await this.rebuildIndicators({ skipBackfill: true }, repos);
     return { count };
   },
 
   /** 项目取消收录或删除时，移除失去来源的整理记录并重建指标。 */
-  async discardProjectArtifacts(projectId, { includeVersions = false } = {}) {
+  async discardProjectArtifacts(projectId, { includeVersions = false } = {}, repos) {
+    if (!repos) return transactRecords(workspace => this.discardProjectArtifacts(projectId, { includeVersions }, workspace));
     const belongsToProject = item => item.projectId === projectId;
     const archivedSource = item => item.sourceType === 'archived_project';
     const shouldRemove = item => belongsToProject(item) && (includeVersions || archivedSource(item));
-    const [facts, candidates, jobs, reports] = await Promise.all([
-      dataFactRepo.all(),
-      dataCandidateRepo.all(),
-      dataJobRepo.all(),
-      dataQualityReportRepo.all(),
-    ]);
-    await Promise.all([
-      dataFactRepo.replaceAll(facts.filter(item => !shouldRemove(item))),
-      dataCandidateRepo.replaceAll(candidates.filter(item => !shouldRemove(item))),
-      dataJobRepo.replaceAll(jobs.filter(item => !shouldRemove(item))),
-      dataQualityReportRepo.replaceAll(reports.filter(item => !shouldRemove(item))),
-    ]);
-    await this.rebuildIndicators({ skipBackfill: true });
+    const artifacts = [repos.dataFactRepo, repos.dataCandidateRepo, repos.dataJobRepo, repos.dataQualityReportRepo];
+    await Promise.all(artifacts.map(async repo => {
+      const rows = await repo.all();
+      await repo.replaceAll(rows.filter(item => !shouldRemove(item)));
+    }));
+    await this.rebuildIndicators({ skipBackfill: true }, repos);
   },
 
   async clearCandidates() {

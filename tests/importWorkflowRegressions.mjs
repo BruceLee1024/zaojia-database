@@ -10,7 +10,7 @@ import { boqLibraryQuotaRelationRepo, boqLibraryRepo, boqRepo, projectRepo, quot
 import { getImportSchema } from '../assets/services/importSchemaService.js?v=6.15';
 import { analyzeImport, commitImport, planImport, recoverImportBatch, reviewResourceImport } from '../assets/services/importWorkflowService.js?v=6.15';
 
-import { dataCandidateRepo, dataFactRepo, dataQualityReportRepo, dataJobRepo, projectBoqQuotaRelationRepo, versionRepo, dbGetAll, dbSetAll } from '../assets/data/repository.js?v=6.15';
+import { dataCandidateRepo, dataFactRepo, dataQualityReportRepo, dataJobRepo, indicatorRepo, projectLifecycleEventRepo, projectBoqQuotaRelationRepo, versionRepo, dbGetAll, dbSetAll } from '../assets/data/repository.js?v=6.15';
 import { dataEngineService } from '../assets/services/dataEngineService.js?v=6.15';
 import { versionService } from '../assets/services/versionService.js?v=6.15';
 import { listImportBatches } from '../assets/data/importRepository.js?v=6.15';
@@ -20,6 +20,7 @@ import { createLegacyJsonBackup, createZipBackup, restoreLegacyJsonBackup, resto
 import { quotaService } from '../assets/services/quotaService.js?v=6.15';
 import { quotaEditValues } from '../assets/utils/quotaEditing.js?v=6.15';
 import { boqService } from '../assets/services/boqService.js?v=6.15';
+import { projectService } from '../assets/services/projectService.js?v=6.15';
 import { costEstimationService, hasCostPrice } from '../assets/services/costEstimationService.js?v=6.15';
 import { boqLibraryService } from '../assets/services/boqLibraryService.js?v=6.15';
 import { suggestBoqDraft, suggestMissingPrices } from '../assets/services/aiAssistService.js?v=6.15';
@@ -998,6 +999,67 @@ async function interruptedVersionRestoreKeepsWorkingDraft() {
   assert.equal((await boqService.update(updated.id,{qty:4})).amount,100);
 }
 
+async function caseLifecycleChangesCommitTogether() {
+  const project = {
+    id: 'case-transaction', name: '待收录工稿', type: '污水厂', status: 'doing', totalCost: 300,
+    currency: 'CNY', region: '江苏', priceYear: '2026', stage: '投标报价', taxIncluded: false, costScope: '建安工程费',
+  };
+  await projectRepo.upsert(project);
+  await boqRepo.upsert({ id: 'case-line', projectId: project.id, code: '001', name: '管道', unit: 'm', qty: 3, unitPrice: 100, amount: 300 });
+  const originalVersion = await versionService.createFromCurrent(project.id);
+  const repos = [projectRepo, boqRepo, versionRepo, dataFactRepo, dataQualityReportRepo, dataJobRepo,
+    dataCandidateRepo, projectLifecycleEventRepo, indicatorRepo];
+  const readState = () => Promise.all(repos.map(repo => repo.all()));
+  const saveCase = () => projectService.save({ ...project, name: '收录确认名称', status: 'archived' });
+  const draftState = await readState();
+  const adapter = window.idbKeyval;
+  const set = adapter.set;
+  async function failIndicatorWrite(operation) {
+    let interrupted = false;
+    adapter.set = async (key, value) => {
+      if (!interrupted && key.endsWith(':indicators')) {
+        interrupted = true;
+        throw new Error('模拟指标写入中断');
+      }
+      return set(key, value);
+    };
+    try { await assert.rejects(operation, /写入中断/); }
+    finally { adapter.set = set; }
+    assert.ok(interrupted);
+  }
+  await failIndicatorWrite(saveCase);
+  assert.deepEqual(await readState(), draftState);
+
+  const [archived, repeated] = await Promise.all([saveCase(), projectService.archive(project.id)]);
+  assert.equal(archived.status, 'archived');
+  assert.equal(archived.name, '收录确认名称');
+  const snapshotId = archived.archivedSnapshotVersionId;
+  assert.equal(repeated.archivedSnapshotVersionId, snapshotId);
+  assert.equal((await versionRepo.byProject(project.id)).length, 2);
+  assert.equal((await versionRepo.findById(snapshotId)).projectSnapshot.name, '收录确认名称');
+  const caseRecords = async repo => (await repo.all()).filter(row => row.projectId === project.id && row.sourceType === 'archived_project');
+  assert.ok((await caseRecords(dataFactRepo)).some(row => row.factType === 'project_cost' && row.versionId === snapshotId));
+  assert.ok((await caseRecords(dataQualityReportRepo)).some(row => row.versionId === snapshotId));
+  assert.equal((await caseRecords(dataJobRepo)).length, 1);
+  assert.ok((await indicatorRepo.all()).some(row => row.sampleProjectIds?.includes(project.id)));
+  assert.deepEqual((await projectLifecycleEventRepo.byProject(project.id)).map(row => row.type), ['archived']);
+  await assert.rejects(versionService.remove(snapshotId), /归档版本不能删除/);
+  await versionService.remove(originalVersion.id);
+  assert.equal(await versionRepo.findById(originalVersion.id), null);
+
+  const archivedState = await readState();
+  await failIndicatorWrite(() => projectService.unlockForRevision(project.id, '复核工程量'));
+  assert.deepEqual(await readState(), archivedState);
+  const unlocked = await projectService.unlockForRevision(project.id, '复核工程量');
+  assert.deepEqual([unlocked.status, unlocked.revisionCount, unlocked.unlockReason], ['doing', 1, '复核工程量']);
+  assert.ok(await versionRepo.findById(snapshotId));
+  assert.equal((await caseRecords(dataFactRepo)).length, 0);
+  assert.equal((await caseRecords(dataQualityReportRepo)).length, 0);
+  assert.equal((await caseRecords(dataJobRepo)).length, 0);
+  assert.equal((await indicatorRepo.all()).some(row => row.sampleProjectIds?.includes(project.id)), false);
+  assert.deepEqual((await projectLifecycleEventRepo.byProject(project.id)).map(row => row.type), ['archived', 'unlocked_for_revision']);
+}
+
 async function resourceCopiesAndBackups() {
   const quota = await quotaService.save({ name: '含卷材定额', unit: 'm²', priceTotal: 80 });
   await resourceRepo.replaceAll([{ id: 'mat', name: '卷材', resourceType: 'material', status: 'active', unit: 'm²' }]);
@@ -1054,7 +1116,8 @@ async function resourceCopiesAndBackups() {
 
 const regressionCases = {
   quotaExcelAndPriceTrace, quotaReplacementsAndLineReferences, quotaUnitAndCurrencyAcrossEntryPoints, bundleVariantsAndPriceOnlySync,
-  bundleKeepsExplicitTotalWithoutParentQuantity, standardBoqExcelPreservesEverySnapshot, interruptedVersionRestoreKeepsWorkingDraft, resourceCopiesAndBackups,
+  bundleKeepsExplicitTotalWithoutParentQuantity, standardBoqExcelPreservesEverySnapshot, interruptedVersionRestoreKeepsWorkingDraft,
+  caseLifecycleChangesCommitTogether, resourceCopiesAndBackups,
   costVersionsRestoreHistoricalInputsAndRecoverWorkingDraft, legacyVersionsOnlyCarryConfirmedLineCosts, costVersionBackupRetainsFeesWithNoCurrentRows,
   amountLineageAndVersions, quotaIdentitiesAndImpact, quotaEditionsAndRegions, strictImportedPricesAndCurrency, durableQuotaImportChoices,
   concurrentQuotaEdits, concurrentStandardBoqEdits, receiptsAndRecovery, rollbackAndUncertainty,

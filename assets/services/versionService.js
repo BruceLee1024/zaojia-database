@@ -197,7 +197,15 @@ export const versionService = {
   },
 
   async remove(versionId) {
-    return await versionRepo.remove(versionId);
+    return transactRecords(async repos => {
+      const version = await repos.versionRepo.findById(versionId);
+      if (!version) return;
+      const project = await repos.projectRepo.findById(version.projectId);
+      if (project?.status === 'archived' && project.archivedSnapshotVersionId === versionId) {
+        throw new Error('当前案例的归档版本不能删除，请先解锁修订。');
+      }
+      await repos.versionRepo.replaceAll((await repos.versionRepo.all()).filter(row => row.id !== versionId));
+    });
   },
 };
 

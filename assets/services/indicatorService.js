@@ -1,7 +1,8 @@
-import { boqRepo, dataCandidateRepo, dataFactRepo, indicatorRepo, projectRepo } from '../data/repository.js?v=6.15';
+import { boqRepo, dataCandidateRepo, dataFactRepo, projectRepo } from '../data/repository.js?v=6.15';
 import { storedLineAmount } from '../utils/costing.js?v=6.15';
 import { projectPricingBasis, pricingRegionOf, taxStatusLabel } from '../utils/pricingBasis.js?v=6.15';
 import { stats, categoryGuess } from '../utils/stats.js?v=6.15';
+import { transactRecords } from '../data/importRepository.js?v=6.15';
 
 const UNSET = '未填写';
 const BUSINESS_FIELDS = ['type', 'scale', 'structure', 'process'];
@@ -320,9 +321,9 @@ export function estimateFromIndicators(indicators, input = {}) {
   };
 }
 
-async function readReferenceData(options = {}) {
+async function readReferenceData(options = {}, repos = { projectRepo, dataFactRepo, dataCandidateRepo }) {
   const [projects, facts, candidates] = await Promise.all([
-    projectRepo.all(), dataFactRepo.all(), options.includeCandidates ? dataCandidateRepo.all() : [],
+    repos.projectRepo.all(), repos.dataFactRepo.all(), options.includeCandidates ? repos.dataCandidateRepo.all() : [],
   ]);
   return { projects, facts: [...facts, ...candidates] };
 }
@@ -332,9 +333,11 @@ export const indicatorService = {
     const { projects, facts } = await readReferenceData(options);
     return analyzeReferenceSamples(projects, facts, filters, options).indicators;
   },
-  async recompute(options = {}) {
-    const indicators = await this.list({}, options);
-    await indicatorRepo.replaceAll(indicators);
+  async recompute(options = {}, repos) {
+    if (!repos) return transactRecords(workspace => this.recompute(options, workspace));
+    const { projects, facts } = await readReferenceData(options, repos);
+    const { indicators } = analyzeReferenceSamples(projects, facts, {}, options);
+    await repos.indicatorRepo.replaceAll(indicators);
     return indicators;
   },
   async benchmarkProject(projectId, filters = {}, options = {}) {

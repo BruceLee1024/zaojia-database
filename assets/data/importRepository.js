@@ -11,6 +11,7 @@ const collections = {
   boqLibraryRepo: STORES.boq_library_items, boqLibraryQuotaRelationRepo: STORES.boq_library_quota_relations,
   resourceRepo: STORES.resource_items, resourcePriceRepo: STORES.resource_prices, quotaResourceUsageRepo: STORES.quota_resource_usages,
   dataFactRepo: STORES.data_facts, dataQualityReportRepo: STORES.data_quality_reports, dataJobRepo: STORES.data_jobs,
+  projectLifecycleEventRepo: STORES.project_lifecycle_events, indicatorRepo: STORES.indicators,
 };
 const queue = createSerializedKeyCoordinator();
 
