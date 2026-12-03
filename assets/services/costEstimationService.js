@@ -162,7 +162,8 @@ export const costEstimationService = {
       if ('costNote' in patch) updated.costNote = String(patch.costNote || '').trim();
       if ('costIncluded' in patch) updated.costIncluded = patch.costIncluded !== false;
       if ('costReviewStatus' in patch) updated.costReviewStatus = String(patch.costReviewStatus || '').trim();
-      const replacedPrice = 'costUnitPrice' in patch && updated.costUnitPrice !== normalizeOptionalCostPrice(line.costUnitPrice);
+      const previousPrice = finiteAmount(line.costUnitPrice);
+      const replacedPrice = 'costUnitPrice' in patch && updated.costUnitPrice !== (previousPrice == null ? null : roundMoney(previousPrice));
       if (replacedPrice && !patch.costSourceRef && line.costSourceRef && line.costSourceRef.mode !== 'cite') {
         updated.costSource = updated.costUnitPrice == null ? '' : 'manual';
         updated.costSourceRef = null;
