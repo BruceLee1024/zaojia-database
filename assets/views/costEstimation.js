@@ -173,7 +173,7 @@ function evidencePanel({ lines, currency, readOnly }) {
 function evidenceTable(lines, currency, readOnly) {
   if (!lines.length) return `<div class="flex flex-1 flex-col items-center justify-center p-10 text-center"><span class="material-symbols-outlined text-[30px] text-slate-400" aria-hidden="true">link_off</span><div class="mt-2 text-sm font-medium text-slate-700">尚未形成成本依据</div><p class="mt-1 text-xs text-slate-500">在“成本覆价”中选择企业定额、历史项目、材料设备价、分包报价等来源后，这里会自动汇总。</p></div>`;
   const sorted = [...lines].sort((a, b) => Number(Boolean(a.costSourceRef)) - Number(Boolean(b.costSourceRef)));
-  return `<div class="overflow-auto flex-1"><table class="w-full min-w-[980px] text-sm"><thead class="sticky top-0 bg-white text-left text-xs text-slate-500"><tr class="border-b border-slate-200"><th class="px-4 py-3">清单项</th><th class="px-3">来源类型</th><th class="px-3">引用记录</th><th class="px-3 text-right">引用单价</th><th class="px-3">日期 / 说明</th><th class="px-4 text-right">操作</th></tr></thead><tbody>${sorted.map(line => { const reference = line.costSourceRef; return `<tr class="border-b border-slate-100"><td class="px-4 py-3"><div class="font-medium text-slate-900">${esc(line.name || '未命名清单')}</div><div class="mt-1 text-xs text-slate-400">${esc(line.code || '-')}</div></td><td class="px-3 py-3"><span class="badge badge-gray">${esc(sourceLabel(line.costSource))}</span></td><td class="px-3 py-3"><div class="${reference ? 'font-medium text-slate-800' : 'text-amber-700'}">${reference ? esc(reference.label) : '待补具体依据'}</div></td><td class="px-3 py-3 text-right tabular-nums">${reference?.unitPrice != null ? money(reference.unitPrice, currency) : '-'}</td><td class="max-w-[320px] px-3 py-3 text-xs leading-5 text-slate-500">${reference ? esc([reference.date, reference.detail].filter(Boolean).join(' · ') || '-') : '已选择来源，但尚未绑定数据记录'}</td><td class="px-4 py-3 text-right"><button data-cost-source-ref="${esc(line.id)}" ${readOnly ? 'disabled' : ''} class="h-8 border ${reference ? 'border-slate-300 text-slate-700' : 'border-amber-300 bg-amber-50 text-amber-800'} bg-white px-3 text-xs disabled:cursor-not-allowed disabled:opacity-40">${reference ? '更换依据' : '补充依据'}</button></td></tr>`; }).join('')}</tbody></table></div>`;
+  return `<div class="overflow-auto flex-1"><table class="w-full min-w-[980px] text-sm"><thead class="sticky top-0 bg-white text-left text-xs text-slate-500"><tr class="border-b border-slate-200"><th class="px-4 py-3">清单项</th><th class="px-3">来源类型</th><th class="px-3">引用记录</th><th class="px-3 text-right">引用单价</th><th class="px-3">日期 / 说明</th><th class="px-4 text-right">操作</th></tr></thead><tbody>${sorted.map(line => { const reference = line.costSourceRef; return `<tr class="border-b border-slate-100"><td class="px-4 py-3"><div class="font-medium text-slate-900">${esc(line.name || '未命名清单')}</div><div class="mt-1 text-xs text-slate-400">${esc(line.code || '-')}</div></td><td class="px-3 py-3"><span class="badge badge-gray">${esc(sourceLabel(line.costSource))}</span></td><td class="px-3 py-3"><div class="${reference ? 'font-medium text-slate-800' : 'text-amber-700'}">${reference ? esc(reference.label) : '待补具体依据'}</div></td><td class="px-3 py-3 text-right tabular-nums">${esc(referencePrices(reference || {}, currency).join(' · ') || '-')}</td><td class="max-w-[320px] px-3 py-3 text-xs leading-5 text-slate-500">${reference ? esc([reference.date, reference.detail].filter(Boolean).join(' · ') || '-') : '已选择来源，但尚未绑定数据记录'}</td><td class="px-4 py-3 text-right"><button data-cost-source-ref="${esc(line.id)}" ${readOnly ? 'disabled' : ''} class="h-8 border ${reference ? 'border-slate-300 text-slate-700' : 'border-amber-300 bg-amber-50 text-amber-800'} bg-white px-3 text-xs disabled:cursor-not-allowed disabled:opacity-40">${reference ? '更换依据' : '补充依据'}</button></td></tr>`; }).join('')}</tbody></table></div>`;
 }
 
 function sourceLabel(value) {
@@ -207,7 +207,7 @@ function tableRow(line, currency, readOnly, riskCostRatio) {
     <td class="px-2 py-3 text-right tabular-nums">${number(line.qty)} <span class="text-xs text-slate-400">${esc(line.unit || '')}</span></td>
     <td class="px-2 py-3 text-right tabular-nums">${money(line.unitPrice, currency)}</td>
     <td class="px-2 py-3 text-right tabular-nums font-medium">${money(line.amount, currency)}</td>
-    <td class="px-2 py-2"><input data-cost-price="${esc(line.id)}" value="${provided ? esc(line.costUnitPrice) : ''}" type="number" step="0.01" ${readOnly || excluded ? 'disabled' : ''} class="h-9 w-full rounded border ${provided ? 'border-slate-300' : 'border-amber-300 bg-amber-50'} px-2 text-right tabular-nums disabled:bg-slate-100" aria-label="${esc(line.name)}内部成本单价" placeholder="待覆价" /></td>
+    <td class="px-2 py-2"><input data-cost-price="${esc(line.id)}" value="${provided ? esc(line.costUnitPrice) : ''}" type="number" step="0.01" ${readOnly || excluded ? 'disabled' : ''} class="h-9 w-full rounded border ${provided ? 'border-slate-300' : 'border-amber-300 bg-amber-50'} px-2 text-right tabular-nums disabled:bg-slate-100" aria-label="${esc(line.name)}内部成本单价" placeholder="待覆价" />${confirmCostControl(line, readOnly)}</td>
     <td class="px-2 py-3 text-right tabular-nums font-semibold ${provided ? 'text-slate-900' : 'text-amber-700'}">${provided ? money(calculateCostAmount(line), currency) : '待覆价'}</td>
     <td class="px-2 py-3 text-right">${ratioBadge(ratio, riskCostRatio)}</td>
     <td class="px-2 py-2"><select data-cost-source="${esc(line.id)}" ${readOnly || excluded ? 'disabled' : ''} class="h-9 w-full rounded border border-slate-300 bg-white px-2 text-xs disabled:bg-slate-100"><option value="">选择来源</option>${COST_SOURCE_OPTIONS.map(option => `<option value="${option.value}" ${line.costSource === option.value ? 'selected' : ''}>${option.label}</option>`).join('')}</select>${costSourceReferenceControl(line, readOnly || excluded)}</td>
@@ -223,8 +223,13 @@ function mobileCostCard(line, currency, readOnly, riskCostRatio) {
     <div class="flex items-start gap-3"><label class="pt-1"><input data-cost-included="${esc(line.id)}" type="checkbox" ${excluded ? '' : 'checked'} ${readOnly ? 'disabled' : ''} /><span class="sr-only">计入测算</span></label><div class="min-w-0 flex-1"><div class="font-medium text-slate-900">${esc(line.name)}</div><div class="mt-1 text-xs text-slate-500">${esc(line.code || '未编码')} · ${number(line.qty)} ${esc(line.unit || '')}</div></div><div class="text-right"><div class="text-xs text-slate-400">投标合价</div><div class="mt-1 font-medium tabular-nums">${money(line.amount, currency)}</div></div></div>
     <div class="mt-3 grid grid-cols-2 gap-2"><label class="text-xs text-slate-500">内部成本单价<input data-cost-price="${esc(line.id)}" value="${provided ? esc(line.costUnitPrice) : ''}" type="number" step="0.01" ${readOnly || excluded ? 'disabled' : ''} class="mt-1 h-10 w-full rounded border border-slate-300 px-2 text-right" placeholder="待覆价" /></label><div><label class="text-xs text-slate-500">成本来源<select data-cost-source="${esc(line.id)}" ${readOnly || excluded ? 'disabled' : ''} class="mt-1 h-10 w-full rounded border border-slate-300 bg-white px-2"><option value="">选择来源</option>${COST_SOURCE_OPTIONS.map(option => `<option value="${option.value}" ${line.costSource === option.value ? 'selected' : ''}>${option.label}</option>`).join('')}</select></label>${costSourceReferenceControl(line, readOnly || excluded)}</div></div>
     <label class="mt-2 block text-xs text-slate-500">依据与风险备注<input data-cost-note="${esc(line.id)}" value="${esc(line.costNote || '')}" ${readOnly || excluded ? 'disabled' : ''} class="mt-1 h-10 w-full rounded border border-slate-300 px-2" placeholder="价格依据、日期、供应商或风险" /></label>
-    <div class="mt-3 flex items-center justify-between gap-2 border-t border-slate-100 pt-2 text-xs"><span class="text-slate-500">成本合价</span><div class="flex items-center gap-2">${ratioBadge(ratio, riskCostRatio)}<strong class="text-sm tabular-nums ${provided ? 'text-slate-900' : 'text-amber-700'}">${provided ? money(calculateCostAmount(line), currency) : '待覆价'}</strong></div></div>
+    <div class="mt-3 flex items-center justify-between gap-2 border-t border-slate-100 pt-2 text-xs"><span class="text-slate-500">成本合价</span><div class="flex items-center gap-2">${confirmCostControl(line, readOnly)}${ratioBadge(ratio, riskCostRatio)}<strong class="text-sm tabular-nums ${provided ? 'text-slate-900' : 'text-amber-700'}">${provided ? money(calculateCostAmount(line), currency) : '待覆价'}</strong></div></div>
   </article>`;
+}
+
+function confirmCostControl(line, readOnly) {
+  if (readOnly || line.costIncluded === false || line.costReviewStatus !== 'pending' || !hasCostPrice(line)) return '';
+  return `<button type="button" data-cost-confirm="${esc(line.id)}" class="mt-1 min-h-8 text-xs text-teal-700 hover:underline" aria-label="确认${esc(line.name || '清单')}成本价">确认成本价</button>`;
 }
 
 function bindEvents(document, model) {
@@ -290,6 +295,10 @@ function bindEvents(document, model) {
       ...(!event.target.value ? {} : { costSource: manualOverride ? 'manual' : (currentSource || 'manual') }),
       ...(manualOverride ? { costNote: reviewedFactorNote(line.costNote) } : {}),
     });
+  });
+  document.querySelectorAll('[data-cost-confirm]').forEach(button => button.onclick = () => {
+    const line = model.lines.find(item => item.id === button.dataset.costConfirm);
+    if (line) updateLine(line.id, { costReviewStatus: 'reviewed' }, { expectedCostUnitPrice: line.costUnitPrice });
   });
   document.querySelectorAll('[data-cost-source]').forEach(select => select.onchange = async event => {
     const lineId = event.target.dataset.costSource;
@@ -378,8 +387,8 @@ function openFactorDialog(projectId, missingCount, defaultRate) {
   });
 }
 
-async function updateLine(id, patch) {
-  await run(async () => { await costEstimationService.updateLine(id, patch); await render(); });
+async function updateLine(id, patch, options) {
+  await run(async () => { await costEstimationService.updateLine(id, patch, options); await render(); });
 }
 
 async function run(action) {
@@ -478,14 +487,14 @@ async function openCostSourceReferenceDialog(line, source, project, settings = {
 }
 
 function costReferenceCard(reference, index) {
-  const price = reference.currency ? `${fmtMoney(reference.unitPrice, reference.currency)} ${reference.currency}` : `${number(reference.unitPrice)}（币种待核对）`;
+  const prices = referencePrices(reference);
   const issues = reference.applyIssues || [];
   return `<article data-cost-ref-card data-cost-ref-search="${esc(`${reference.label} ${reference.detail}`.toLowerCase())}" class="rounded-lg border border-slate-200 bg-white p-3">
     <div class="flex flex-wrap items-start justify-between gap-3">
       <div class="min-w-0 flex-1">
         <div class="font-medium text-slate-900">${esc(reference.label)}</div>
         <div class="mt-1 text-xs leading-5 text-slate-500">${esc(reference.detail)}</div>
-        ${reference.unitPrice != null ? `<div class="mt-2 font-semibold tabular-nums text-slate-900">${esc(price)}<span class="ml-1 text-xs font-normal text-slate-500">/单位</span></div>` : ''}
+        ${prices.length ? `<div class="mt-2 font-semibold tabular-nums text-slate-900">${esc(prices.join(' · '))}<span class="ml-1 text-xs font-normal text-slate-500">/单位</span></div>` : ''}
         ${issues.length ? `<div class="mt-1 text-xs leading-5 text-amber-800">${esc(issues.join(' · '))}</div>` : ''}
       </div>
       <div class="flex shrink-0 flex-wrap gap-2">
@@ -494,6 +503,18 @@ function costReferenceCard(reference, index) {
       </div>
     </div>
   </article>`;
+}
+
+function referencePrices(reference, fallbackCurrency = '') {
+  const currency = reference.currency || fallbackCurrency;
+  const money = value => currency ? fmtMoney(value, currency) : `${number(value)}（币种待核对）`;
+  const source = reference.sourceUnitPrice;
+  const applied = reference.unitPrice;
+  if (source != null && (reference.taxIncluded !== false || source !== applied)) {
+    const label = reference.taxIncluded === true ? '含税原价' : '来源单价';
+    return [`${label} ${money(source)}`, ...(applied == null ? [] : [`未税带入价 ${money(applied)}`])];
+  }
+  return applied == null ? [] : [money(applied)];
 }
 
 async function applyCostReference(line, source, reference, applyPrice) {

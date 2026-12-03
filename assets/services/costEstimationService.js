@@ -1,5 +1,5 @@
 import { boqRepo, projectRepo } from '../data/repository.js?v=6.15';
-import { calculateAmount, roundMoney, storedLineAmount } from '../utils/costing.js?v=6.15';
+import { calculateAmount, finiteAmount, roundMoney, storedLineAmount } from '../utils/costing.js?v=6.15';
 import { assertProjectEditableById } from './projectLockService.js?v=6.15';
 import { transactRecords } from '../data/importRepository.js?v=6.15';
 import { isLinkedPriceSource, validateCurrentCostReference } from './costSourceReferenceService.js?v=6.15&build=20260814f';
@@ -131,11 +131,14 @@ export const costEstimationService = {
     return { project, lines, settings, summary: summarizeCostEstimate(lines, settings) };
   },
 
-  async updateLine(lineId, patch = {}) {
+  async updateLine(lineId, patch = {}, { expectedCostUnitPrice } = {}) {
     return transactRecords(async repos => {
       const line = await repos.boqRepo.findById(lineId);
       if (!line) throw new Error('清单项不存在');
       const project = await assertProjectEditableById(line.projectId, repos.projectRepo);
+      if (expectedCostUnitPrice !== undefined && expectedCostUnitPrice !== line.costUnitPrice) {
+        throw new Error('成本单价已变化，请重新打开后复核');
+      }
       const updated = { ...line };
       if ('costSource' in patch) {
         const source = String(patch.costSource || '').trim();
@@ -149,13 +152,26 @@ export const costEstimationService = {
       if ('costSourceRef' in patch) {
         let reference = patch.costSourceRef;
         if (reference && 'costUnitPrice' in patch && updated.costUnitPrice != null) {
+          if (reference.mode === 'cite') throw new Error('仅引用的依据不能直接带价');
           reference = await applicableCostReference(line, project, updated.costSource, reference, updated.costUnitPrice, repos);
+        } else if (reference?.mode === 'apply') {
+          throw new Error('请同时提交带入的成本单价');
         }
         updated.costSourceRef = normalizeCostSourceReference(reference, updated.costSource);
       }
       if ('costNote' in patch) updated.costNote = String(patch.costNote || '').trim();
       if ('costIncluded' in patch) updated.costIncluded = patch.costIncluded !== false;
       if ('costReviewStatus' in patch) updated.costReviewStatus = String(patch.costReviewStatus || '').trim();
+      const previousPrice = finiteAmount(line.costUnitPrice);
+      const replacedPrice = 'costUnitPrice' in patch && updated.costUnitPrice !== (previousPrice == null ? null : roundMoney(previousPrice));
+      if (replacedPrice && !patch.costSourceRef && line.costSourceRef && line.costSourceRef.mode !== 'cite') {
+        updated.costSource = updated.costUnitPrice == null ? '' : 'manual';
+        updated.costSourceRef = null;
+        updated.costReviewStatus = updated.costUnitPrice == null ? '' : 'pending';
+        if (!('costNote' in patch)) {
+          updated.costNote = String(line.costNote || '').split('\n').filter(row => !/^(?:引用|AI建议)：/.test(row.trim())).join('\n').trim();
+        }
+      }
       updated.costUpdatedAt = new Date().toISOString();
       await repos.boqRepo.update(lineId, updated);
       return updated;
@@ -171,30 +187,33 @@ export const costEstimationService = {
   },
 
   async applyQuoteFactor(projectId, factor, { onlyMissing = true } = {}) {
-    await assertProjectEditableById(projectId);
     const ratio = Number(factor);
     if (!Number.isFinite(ratio) || ratio <= 0 || ratio > 2) throw new Error('折算比例必须大于 0 且不超过 200%');
-    const all = await boqRepo.all();
-    let updatedCount = 0;
-    const now = new Date().toISOString();
-    const next = all.map(line => {
-      if (line.projectId !== projectId || line.costIncluded === false) return line;
-      if (onlyMissing && hasCostPrice(line)) return line;
-      if (!Number.isFinite(Number(line.unitPrice))) return line;
-      const costUnitPrice = roundMoney(Number(line.unitPrice) * ratio);
-      updatedCount += 1;
-      return {
-        ...line,
-        costUnitPrice,
-        costAmount: roundMoney(calculateAmount(line.qty, costUnitPrice, line.factor)),
-        costSource: 'quote_factor',
-        costReviewStatus: 'pending',
-        costNote: `按投标综合单价的 ${roundMoney(ratio * 100, 2)}% 折算，待复核`,
-        costUpdatedAt: now,
-      };
+    return transactRecords(async repos => {
+      await assertProjectEditableById(projectId, repos.projectRepo);
+      const all = await repos.boqRepo.all();
+      let updatedCount = 0;
+      const now = new Date().toISOString();
+      const next = all.map(line => {
+        if (line.projectId !== projectId || line.costIncluded === false) return line;
+        if (onlyMissing && hasCostPrice(line)) return line;
+        if (!Number.isFinite(Number(line.unitPrice))) return line;
+        const costUnitPrice = roundMoney(Number(line.unitPrice) * ratio);
+        updatedCount += 1;
+        return {
+          ...line,
+          costUnitPrice,
+          costAmount: roundMoney(calculateAmount(line.qty, costUnitPrice, line.factor)),
+          costSource: 'quote_factor',
+          costSourceRef: null,
+          costReviewStatus: 'pending',
+          costNote: `按投标综合单价的 ${roundMoney(ratio * 100, 2)}% 折算，待复核`,
+          costUpdatedAt: now,
+        };
+      });
+      if (updatedCount) await repos.boqRepo.replaceAll(next);
+      return updatedCount;
     });
-    await boqRepo.replaceAll(next);
-    return updatedCount;
   },
 
   async applyAiSuggestions(projectId, suggestions = []) {
@@ -273,6 +292,10 @@ export function normalizeCostSourceReference(reference, source = '') {
     currency: String(reference.currency || '').trim(),
     region: reference.region ? { ...reference.region } : null,
     taxIncluded: typeof reference.taxIncluded === 'boolean' ? reference.taxIncluded : null,
+    ...(type === 'resource' && {
+      sourceUnitPrice: finiteAmount(reference.sourceUnitPrice),
+      taxRate: reference.taxRate == null ? null : normalizeRate(reference.taxRate, null),
+    }),
     scopeProjectId: String(reference.scopeProjectId || ''),
     validFrom: String(reference.validFrom || ''),
     validTo: String(reference.validTo || ''),

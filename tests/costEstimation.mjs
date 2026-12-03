@@ -127,7 +127,7 @@ export function testCostEstimationMath() {
   const resources = rankResourceReferences(
     { name: 'C30混凝土', unit: 'm³' },
     [{ id: 'r1', name: 'C30商品混凝土', unit: 'm³', preferredPriceId: 'rp1' }],
-    [{ id: 'rp1', resourceId: 'r1', unitPrice: 420, sourceType: 'supplier_quote', priceDate: '2000-01-01', status: 'active', currency: 'CNY' }],
+    [{ id: 'rp1', resourceId: 'r1', unitPrice: 420, taxIncluded: false, sourceType: 'supplier_quote', priceDate: '2000-01-01', status: 'active', currency: 'CNY' }],
     { currency: 'CNY' },
   );
   assert.equal(resources[0].sourceId, 'rp1');
@@ -169,7 +169,7 @@ export function testCostEstimationMath() {
 
 const priceProject = { id: 'cost-project', name: '成本测算项目', status: 'doing', totalCost: 1000, currency: 'CNY', pricingDate: '2020-06-01', pricingRegion: { province: '江苏', city: '南京' } };
 const material = { id: 'r', name: 'C30混凝土', unit: 'm³', status: 'active' };
-const validPrice = { id: 'valid', resourceId: material.id, unitPrice: 320, currency: 'CNY', status: 'active', region: { province: '江苏' }, priceDate: '2000-01-01', validTo: '2099-01-01' };
+const validPrice = { id: 'valid', resourceId: material.id, unitPrice: 320, taxIncluded: false, currency: 'CNY', status: 'active', region: { province: '江苏' }, priceDate: '2000-01-01', validTo: '2099-01-01' };
 const referencePrices = [
   validPrice,
   { ...validPrice, id: 'usd', currency: 'USD', unitPrice: 10 },
@@ -286,8 +286,57 @@ export async function testCostEstimationPersistence() {
 
   await repo.projectRepo.update('cost-project', { status: 'archived' });
   await assert.rejects(() => costEstimationService.updateLine('manual-price', { costUnitPrice: 70 }), /只读状态/);
+  await testResourceTaxAndManualReplacement(repo);
   globalThis.window = previousWindow;
   globalThis.localStorage = previousLocalStorage;
+}
+
+async function testResourceTaxAndManualReplacement(repo) {
+  const project = { ...priceProject, id: 'supplier-tax', costSettings: { taxRate: 9, measureRate: 0 } };
+  const line = { id: 'priced-by-supplier', projectId: project.id, name: material.name, unit: material.unit, qty: 1, amount: 150, unitPrice: 150 };
+  const gross = { ...validPrice, id: 'gross-nine', unitPrice: 109, taxIncluded: true, taxRate: 9 };
+  const unknownRate = { ...gross, id: 'unknown-rate', taxRate: 0 };
+  const unknownTaxStatus = { ...gross, id: 'unknown-status', taxIncluded: undefined };
+  const prices = [gross, unknownRate, unknownTaxStatus];
+  await repo.projectRepo.upsert(project);
+  await repo.resourcePriceRepo.replaceAll(prices);
+  await repo.boqRepo.upsert(line);
+  const candidates = await costSourceReferenceService.list(line, 'resource');
+  const supplier = candidates.find(row => row.sourceId === gross.id);
+  const onlyCite = candidates.find(row => row.sourceId === unknownRate.id);
+  assert.deepEqual([supplier.sourceUnitPrice, supplier.taxRate, supplier.unitPrice, supplier.canApplyPrice], [109, 9, 100, true]);
+  assert.deepEqual([onlyCite.sourceUnitPrice, onlyCite.unitPrice, onlyCite.canApplyPrice], [109, null, false]);
+  assert.ok(onlyCite.applyIssues.includes('含税资源价的来源税率待核对'));
+  assert.ok(candidates.find(row => row.sourceId === unknownTaxStatus.id).applyIssues.includes('来源报价的含税状态待核对'));
+
+  const patch = { costSource: 'resource', costSourceRef: supplier, costUnitPrice: 100, costReviewStatus: 'pending' };
+  await assert.rejects(() => costEstimationService.updateLine(line.id, { ...patch, costUnitPrice: 109 }), /带入单价与来源单价不一致/);
+  await assert.rejects(() => costEstimationService.updateLine(line.id, { ...patch, costSourceRef: onlyCite }), /来源税率待核对/);
+  const cited = await costEstimationService.updateLine(line.id, { costSource: 'resource', costSourceRef: { ...onlyCite, mode: 'cite' } });
+  assert.deepEqual([cited.costSourceRef.mode, cited.costSourceRef.sourceUnitPrice, hasCostPrice(cited)], ['cite', 109, false]);
+
+  const applied = await costEstimationService.updateLine(line.id, { ...patch, costNote: '引用：供应商报价\n工地交货' });
+  assert.deepEqual([applied.costSourceRef.sourceUnitPrice, applied.costSourceRef.unitPrice, applied.costSourceRef.taxRate], [109, 100, 9]);
+  const { summary } = await costEstimationService.load(project.id);
+  assert.deepEqual([summary.directCost, summary.taxAmount, summary.totalCost], [100, 9, 109]);
+  const verified = await costEstimationService.updateLine(line.id, { costReviewStatus: 'reviewed' }, { expectedCostUnitPrice: 100 });
+  assert.equal(verified.costSourceRef.id, supplier.id);
+  const manual = await costEstimationService.updateLine(line.id, { costUnitPrice: 80, costSource: 'resource', costReviewStatus: 'reviewed' });
+  assert.deepEqual([manual.costSource, manual.costSourceRef, manual.costReviewStatus, manual.costNote], ['manual', null, 'pending', '工地交货']);
+  assert.equal((await costEstimationService.load(project.id)).summary.decisionReady, false);
+  await assert.rejects(() => costEstimationService.updateLine(line.id, { costReviewStatus: 'reviewed' }, { expectedCostUnitPrice: 100 }), /成本单价已变化/);
+  await costEstimationService.updateLine(line.id, { costReviewStatus: 'reviewed' }, { expectedCostUnitPrice: 80 });
+  assert.equal((await costEstimationService.load(project.id)).summary.decisionReady, true);
+
+  await costEstimationService.updateLine(line.id, { costUnitPrice: null });
+  const [ai] = generateCostSuggestions([line], { projects: [project], resources: [material], prices }).suggestions;
+  assert.deepEqual([ai.costSource, ai.suggestedPrice, ai.costSourceRef.sourceUnitPrice], ['resource', 100, 109]);
+  assert.equal(await costEstimationService.applyAiSuggestions(project.id, [ai]), 1);
+  assert.equal((await costEstimationService.load(project.id)).summary.totalCost, 109);
+  assert.equal(await costEstimationService.applyQuoteFactor(project.id, 0.8, { onlyMissing: false }), 1);
+  const factored = await repo.boqRepo.findById(line.id);
+  assert.deepEqual([factored.costUnitPrice, factored.costSource, factored.costSourceRef, factored.costReviewStatus],
+    [120, 'quote_factor', null, 'pending']);
 }
 
 export async function testCostWorkbookMatchesCurrentQuantity() {
