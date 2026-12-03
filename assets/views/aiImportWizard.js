@@ -341,7 +341,9 @@ function previewRowsHtml(rows, { isProjectImport, resourceImport }) {
     const bundle = state.targetType === 'boq_quota_bundle';
     const child = bundle && row.data.rowKind === 'quota';
     const badge = bundle ? `<span class="badge ${child ? 'badge-yellow' : 'badge-blue'}">${child ? '定额' : '清单'}</span>` : '';
-    const section = isProjectImport && row.data.sourceSectionName ? `<div class="mt-1 text-[11px] font-normal text-slate-500">${esc([row.data.sourceSectionCode, row.data.sourceSectionName].filter(Boolean).join(' '))}</div>` : '';
+    const sectionLabel = [row.data.sourceSectionCode, row.data.sourceSectionName].filter(Boolean).join(' ');
+    const scope = [row.data.sourceUnitName, sectionLabel].filter(Boolean).join(' / ');
+    const section = isProjectImport && scope ? `<div class="mt-1 text-[11px] font-normal text-slate-500">${esc(scope)}</div>` : '';
     const blankPrice = (resourceImport || child) ? row.data.unitPriceProvided === false : state.targetType === 'quota' && !row.data.priceProvided;
     const price = blankPrice ? '—' : row.data.unitPrice ?? row.data.priceTotal ?? '—';
     const messages = (state.impactRows.get(row.id)?.issues || row.issues).map(issue => issue.message);
