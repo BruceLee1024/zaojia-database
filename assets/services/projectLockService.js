@@ -12,8 +12,8 @@ export function assertProjectEditable(project) {
   return project;
 }
 
-export async function assertProjectEditableById(projectId) {
-  return assertProjectEditable(await projectRepo.findById(projectId));
+export async function assertProjectEditableById(projectId, repo = projectRepo) {
+  return assertProjectEditable(await repo.findById(projectId));
 }
 
 export async function recordProjectLifecycleEvent(projectId, type, detail = {}) {

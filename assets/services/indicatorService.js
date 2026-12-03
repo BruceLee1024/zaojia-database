@@ -1,104 +1,154 @@
+import { boqRepo, dataCandidateRepo, dataFactRepo, indicatorRepo, projectRepo } from '../data/repository.js?v=6.15';
 import { storedLineAmount } from '../utils/costing.js?v=6.15';
-// 指标服务
-import { projectRepo, boqRepo, indicatorRepo, dataFactRepo } from '../data/repository.js?v=6.15';
+import { projectPricingBasis, pricingRegionOf, taxStatusLabel } from '../utils/pricingBasis.js?v=6.15';
 import { stats, categoryGuess } from '../utils/stats.js?v=6.15';
 
 const UNSET = '未填写';
+const BUSINESS_FIELDS = ['type', 'scale', 'structure', 'process'];
+const PRICING_FIELDS = {
+  currency: '币种', region: '地区', year: '计价期', stage: '计价阶段', taxStatus: '含税状态', costScope: '费用范围',
+};
 const PROJECT_METRICS = [
-  { key: 'totalCost', label: '总造价(元)', value: p => Number(p.totalCost || 0) },
-  { key: 'areaCost', label: '单方造价(元/㎡)', value: p => Number(p.area) ? Number(p.totalCost || 0) / Number(p.area) : null },
-  { key: 'waterCost', label: '单水造价(元/(m³·d))', value: p => Number(p.dailyCapacity) ? Number(p.totalCost || 0) / (Number(p.dailyCapacity) * 10000) : null },
+  { key: 'totalCost', name: '总造价', suffix: '' },
+  { key: 'areaCost', name: '单方造价', suffix: '/㎡' },
+  { key: 'waterCost', name: '单水造价', suffix: '/(m³·d)' },
 ];
 
-export function projectDims(p = {}) {
+export function projectRegionLabel(project = {}, level = 'full') {
+  const { province, city, district } = pricingRegionOf(project);
+  if (level === 'province') return province || UNSET;
+  if ((level === 'city' && !city) || (level === 'district' && !district)) return UNSET;
+  return [province, city, level === 'city' ? '' : district].filter(Boolean).join(' · ') || UNSET;
+}
+
+export function projectDims(project = {}) {
+  return dimensions(projectPricingBasis(project));
+}
+
+function dimensions(basis) {
   return {
-    type: p.type || UNSET,
-    scale: p.scale || UNSET,
-    process: p.process || p.processType || UNSET,
-    structure: p.structure || UNSET,
-    region: projectRegionLabel(p),
-    year: String(p.priceYear || p.baseYear || (p.archivedAt ? new Date(p.archivedAt).getFullYear() : '') || UNSET),
-    stage: p.stage || UNSET,
+    type: basis.type || UNSET, scale: basis.scale || UNSET,
+    process: basis.process || UNSET, structure: basis.structure || UNSET,
+    region: projectRegionLabel(basis),
+    province: projectRegionLabel(basis, 'province'),
+    city: projectRegionLabel(basis, 'city'),
+    district: projectRegionLabel(basis, 'district'),
+    year: basis.priceYear || UNSET,
+    stage: basis.stage || UNSET,
+    currency: basis.currency,
+    taxStatus: taxStatusLabel(basis.taxIncluded),
+    costScope: basis.costScope,
   };
 }
 
-export function projectRegionLabel(project = {}, level = 'full') {
-  const pricing = project.pricingRegion || {};
-  if (level === 'province') return pricing.province || project.region || UNSET;
-  if (level === 'city') return pricing.city || pricing.province || project.region || UNSET;
-  if (level === 'district') return pricing.district || pricing.city || pricing.province || project.region || UNSET;
-  return [pricing.province, pricing.city, pricing.district].filter(Boolean).join(' · ') || project.region || UNSET;
+function isKnown(value) {
+  return value && value !== UNSET;
 }
 
-export function aggregateReferenceProjects(projects = [], facts = [], dimension = 'type') {
-  const projectMap = new Map(projects.filter(project => project.status === 'archived').map(project => [project.id, project]));
-  const latestFacts = new Map();
-  facts
-    .filter(fact => fact.status === 'formal' && fact.sourceType === 'archived_project' && fact.factType === 'project_cost' && projectMap.has(fact.projectId))
-    .sort((a, b) => String(a.updatedAt || a.createdAt || '').localeCompare(String(b.updatedAt || b.createdAt || '')))
-    .forEach(fact => latestFacts.set(fact.projectId, fact));
-  const rows = [...latestFacts.entries()].map(([projectId, fact]) => {
-    const project = projectMap.get(projectId);
-    const totalCost = Number(fact.payload?.totalCost || 0);
-    const area = Number(project.area || project.buildingArea || 0);
-    const capacity = Number(project.dailyCapacity || 0);
-    return {
-      project,
-      fact,
-      totalCost,
-      areaCost: area > 0 ? totalCost / area : null,
-      waterCost: capacity > 0 ? totalCost / (capacity * 10000) : null,
-      dimension: referenceDimensionValue(project, dimension),
-    };
-  }).filter(row => row.totalCost > 0);
-  const grouped = new Map();
-  rows.forEach(row => {
-    const key = row.dimension || UNSET;
-    if (!grouped.has(key)) grouped.set(key, []);
-    grouped.get(key).push(row);
+export function matchesReferenceFilters(dims, filters = {}, { includeUnknown = false } = {}) {
+  return Object.entries(filters).every(([key, expected]) => {
+    if (!expected || !Object.hasOwn(dims, key)) return true;
+    if (includeUnknown && !isKnown(dims[key])) return true;
+    if (key === 'region') return [dims.region, dims.province, dims.city].includes(expected);
+    return String(dims[key]) === String(expected);
   });
-  return [...grouped.entries()].map(([key, items]) => {
-    const total = stats(items.map(item => item.totalCost));
-    const areaValues = items.map(item => item.areaCost).filter(Number.isFinite);
-    const waterValues = items.map(item => item.waterCost).filter(Number.isFinite);
+}
+
+function totalIssues(dims) {
+  return Object.entries(PRICING_FIELDS).filter(([key]) => !isKnown(dims[key])).map(([, label]) => `${label}待核对`);
+}
+
+function newestProjectFacts(projects, facts, options) {
+  const byProject = new Map(projects.map(project => [project.id, project]));
+  const rank = fact => (fact.sourceType === 'archived_project' ? 2 : 0) + (fact.status === 'formal' ? 1 : 0);
+  const latest = new Map();
+  for (const fact of facts) {
+    if (fact.factType !== 'project_cost' || !(fact.status === 'formal' || (options.includeCandidates && fact.status === 'candidate'))) continue;
+    const project = byProject.get(fact.projectId);
+    if (!project) continue;
+    if (fact.sourceType === 'archived_project') {
+      if (project.status !== 'archived') continue;
+      if (project.archivedSnapshotVersionId && fact.versionId && project.archivedSnapshotVersionId !== fact.versionId) continue;
+    } else if (!(options.includeVersions && fact.sourceType === 'version')) continue;
+    const old = latest.get(fact.projectId);
+    if (!old || rank(fact) > rank(old) || (rank(fact) === rank(old) && factDate(fact) >= factDate(old))) {
+      latest.set(fact.projectId, fact);
+    }
+  }
+  return latest;
+}
+
+function factDate(fact) {
+  return String(fact.updatedAt || fact.createdAt || '');
+}
+
+export function referenceProjectRows(projects = [], facts = [], options = {}) {
+  const latest = newestProjectFacts(projects, facts, options);
+  return projects.filter(project => project.status === 'archived' || latest.has(project.id)).map(project => {
+    const fact = latest.get(project.id);
+    const legacyBasis = fact?.sourceType === 'version' ? {} : project;
+    const basis = projectPricingBasis(fact?.payload?.pricingBasis ?? { ...legacyBasis, currency: fact?.payload?.currency ?? legacyBasis.currency });
+    const totalCost = positiveCost(fact?.payload?.totalCost ?? (fact ? null : project.totalCost));
+    const row = pricedProject(project, basis, totalCost);
+    const issues = [...row.issues];
+    if (!fact) issues.push('缺少正式造价记录');
+    if (!totalCost) issues.push('总造价待核对');
+    return { ...row, fact, issues };
+  });
+}
+
+function positiveCost(raw) {
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function pricedProject(project, basis, totalCost) {
+  const dims = dimensions(basis);
+  return {
+    project, basis, dims, totalCost,
+    issues: totalIssues(dims),
+    areaCost: basis.areaScopeConfirmed && totalCost ? totalCost / basis.area : null,
+    waterCost: basis.capacityScopeConfirmed && totalCost ? totalCost / (basis.dailyCapacity * 10000) : null,
+  };
+}
+
+function pendingRows(samples, filters) {
+  return samples.filter(row => matchesReferenceFilters(row.dims, filters, { includeUnknown: true }))
+    .flatMap(row => {
+      const reasons = [
+        ...row.issues,
+        ...(row.basis.area && !row.basis.areaScopeConfirmed ? ['建筑面积与费用范围待确认'] : []),
+        ...(row.basis.dailyCapacity && !row.basis.capacityScopeConfirmed ? ['日处理量与费用范围待确认'] : []),
+      ];
+      return reasons.length ? [{ project: row.project, reasons }] : [];
+    });
+}
+
+export function aggregateReferenceProjects(projects = [], facts = [], dimension = 'type', filters = {}) {
+  const grouped = new Map();
+  for (const row of referenceProjectRows(projects, facts)) {
+    const { dims } = row;
+    const key = dims[dimension] || UNSET;
+    if (row.issues.length || !isKnown(key) || !matchesReferenceFilters(dims, filters)) continue;
+    const groupKey = JSON.stringify([key, dims.currency, dims.taxStatus, dims.costScope]);
+    if (!grouped.has(groupKey)) grouped.set(groupKey, { key, rows: [] });
+    grouped.get(groupKey).rows.push(row);
+  }
+  return [...grouped.values()].map(({ key, rows }) => {
+    const { currency, taxStatus, costScope } = rows[0].dims;
+    const area = stats(rows.map(row => row.areaCost).filter(Number.isFinite));
+    const water = stats(rows.map(row => row.waterCost).filter(Number.isFinite));
     return {
-      key,
-      count: items.length,
-      total,
-      area: stats(areaValues),
-      water: stats(waterValues),
-      areaCoverage: items.length ? areaValues.length / items.length : 0,
-      waterCoverage: items.length ? waterValues.length / items.length : 0,
-      projectIds: items.map(item => item.project.id),
+      key, currency, taxStatus, costScope, count: rows.length,
+      total: stats(rows.map(row => row.totalCost)), area, water,
+      areaCoverage: (area?.n || 0) / rows.length,
+      waterCoverage: (water?.n || 0) / rows.length,
+      projectIds: rows.map(row => row.project.id),
+      samples: rows.map(row => evidence(row, row.totalCost)),
+      areaSamples: rows.filter(row => Number.isFinite(row.areaCost)).map(row => evidence(row, row.areaCost)),
+      waterSamples: rows.filter(row => Number.isFinite(row.waterCost)).map(row => evidence(row, row.waterCost)),
     };
-  }).sort((a, b) => b.count - a.count || Number(b.total?.median || 0) - Number(a.total?.median || 0));
-}
-
-function referenceDimensionValue(project, dimension) {
-  if (dimension === 'province' || dimension === 'city' || dimension === 'district') return projectRegionLabel(project, dimension);
-  if (dimension === 'year') return projectDims(project).year;
-  return projectDims(project)[dimension] || UNSET;
-}
-
-function bucketKey(dims, mode = 'core') {
-  const keys = mode === 'full'
-    ? ['type', 'scale', 'process', 'structure', 'region', 'year']
-    : ['type', 'scale', 'structure'];
-  return keys.map(k => dims[k]).filter(Boolean).join(' / ') || UNSET;
-}
-
-function quartileSorted(sorted, p) {
-  if (!sorted.length) return 0;
-  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.floor(p * (sorted.length - 1))))];
-}
-
-function outlierBounds(values) {
-  const sorted = [...values].sort((a, b) => a - b);
-  if (sorted.length < 4) return { low: -Infinity, high: Infinity, p25: quartileSorted(sorted, 0.25), p75: quartileSorted(sorted, 0.75), iqr: 0 };
-  const p25 = quartileSorted(sorted, 0.25);
-  const p75 = quartileSorted(sorted, 0.75);
-  const iqr = p75 - p25;
-  return { low: p25 - 1.5 * iqr, high: p75 + 1.5 * iqr, p25, p75, iqr };
+  }).sort((a, b) => b.count - a.count || a.key.localeCompare(b.key) || a.currency.localeCompare(b.currency));
 }
 
 function confidenceOf(n, dispersion, outlierCount) {
@@ -106,202 +156,197 @@ function confidenceOf(n, dispersion, outlierCount) {
   if (dispersion > 0.8) score -= 1;
   if (dispersion > 1.4) score -= 1;
   if (outlierCount) score -= 1;
-  if (score >= 4) return { level: '高可信', score };
-  if (score >= 3) return { level: '中可信', score };
-  if (score >= 2) return { level: '低可信', score };
-  return { level: '仅参考', score };
+  return { confidence: ['仅参考', '低可信', '中可信', '高可信'][Math.max(0, score - 1)], confidenceScore: score };
 }
 
-function enrichIndicator(base) {
-  const cleanValues = base.values.filter(v => Number.isFinite(v));
-  const bounds = outlierBounds(cleanValues);
-  const outlierCount = cleanValues.filter(v => v < bounds.low || v > bounds.high).length;
-  const usable = base.excludeOutliers ? cleanValues.filter(v => v >= bounds.low && v <= bounds.high) : cleanValues;
-  const s = stats(usable) || { n: 0, min: 0, p25: 0, median: 0, p75: 0, max: 0, mean: 0 };
-  const iqr = s.p75 - s.p25;
-  const dispersion = s.median ? Math.abs(iqr / s.median) : 0;
-  const confidence = confidenceOf(s.n, dispersion, outlierCount);
+function evidence(row, value) {
   return {
-    ...base,
-    ...s,
-    rawN: cleanValues.length,
-    iqr,
-    dispersion,
-    outlierCount,
-    confidence: confidence.level,
-    confidenceScore: confidence.score,
+    projectId: row.project.id, projectName: row.project.name || '未命名项目',
+    factId: row.fact?.id, sourceType: row.fact?.sourceType, sourceStatus: row.fact?.status,
+    pricingDate: row.basis.pricingDate, dims: row.dims, value,
+  };
+}
+
+function summarizeIndicator(indicator, excludeOutliers) {
+  const raw = stats(indicator.samples.map(sample => sample.value));
+  const iqr = raw.p75 - raw.p25;
+  const outliers = new Set(raw.n < 4 ? [] : indicator.samples.filter(sample => sample.value < raw.p25 - 1.5 * iqr || sample.value > raw.p75 + 1.5 * iqr));
+  const samples = excludeOutliers ? indicator.samples.filter(sample => !outliers.has(sample)) : indicator.samples;
+  const values = samples.map(sample => sample.value);
+  const summary = stats(values);
+  const dispersion = Math.abs((summary.p75 - summary.p25) / (summary.median || 1));
+  return {
+    ...indicator, ...summary, samples, values, rawN: raw.n, iqr: summary.p75 - summary.p25, dispersion,
+    sampleProjectIds: samples.map(sample => sample.projectId),
+    sampleYears: samples.map(sample => sample.dims.year),
+    outlierCount: outliers.size, excludeOutliers: Boolean(excludeOutliers),
+    ...confidenceOf(summary.n, dispersion, outliers.size),
     updatedAt: new Date().toISOString(),
   };
 }
 
-function pushVal(indicators, project, dims, metric, level, value, extra = {}) {
-  if (!Number.isFinite(value)) return;
-  const key = bucketKey(dims, extra.bucketMode || 'core');
-  let it = indicators.find(x => x.typeKey === key && x.metric === metric && x.level === level);
-  if (!it) {
-    it = {
-      typeKey: key,
-      metric,
-      level,
-      values: [],
-      sampleProjectIds: [],
-      sampleYears: [],
-      filters: { ...dims },
-      bucketMode: extra.bucketMode || 'core',
-      category: extra.category || '',
-    };
-    indicators.push(it);
-  }
-  it.values.push(value);
-  it.sampleProjectIds.push(project.id);
-  if (dims.year && dims.year !== UNSET) it.sampleYears.push(dims.year);
+function metricUnit(currency, suffix = '') {
+  return `${currency === 'CNY' ? '元' : currency || '币种待核对'}${suffix}`;
 }
 
-function passesFilters(project, filters = {}) {
-  const dims = projectDims(project);
-  return ['type', 'scale', 'process', 'structure', 'region', 'year', 'stage'].every(k => {
-    return !filters[k] || filters[k] === dims[k];
-  });
+function factSourceKey(fact) {
+  return JSON.stringify([fact.projectId, fact.sourceType, fact.sourceId, fact.versionId || '']);
 }
 
-function categoryTotals(lines) {
-  const groups = {};
-  lines.forEach(line => {
-    const cat = line.majorCategory || line.category || categoryGuess(line.name);
-    groups[cat] = (groups[cat] || 0) + storedLineAmount(line);
-  });
-  return groups;
-}
-
-export async function recomputeIndicators(options = {}) {
-  const [allProjects, facts] = await Promise.all([projectRepo.all(), dataFactRepo.all()]);
-  const projectMap = new Map(allProjects.map(p => [p.id, p]));
-  const includeCandidates = !!options.includeCandidates;
-  const includeVersions = !!options.includeVersions;
-  const statusAllowed = f => f.status === 'formal' || (includeCandidates && f.status === 'candidate');
-  const sourceAllowed = f => f.sourceType === 'archived_project' || (includeVersions && f.sourceType === 'version');
-  const projectFacts = facts.filter(f => statusAllowed(f) && sourceAllowed(f) && f.factType === 'project_cost' && Number(f.payload?.totalCost || 0) > 0);
-  const categoryCostFacts = facts.filter(f => statusAllowed(f) && sourceAllowed(f) && f.factType === 'category_cost');
-  const indicators = [];
-
-  for (const fact of projectFacts) {
-    const p = projectMap.get(fact.projectId);
-    if (!p) continue;
-    if (fact.sourceType === 'archived_project' && p.status !== 'archived') continue;
-    const dims = projectDims(p);
-    const totalCost = Number(fact.payload?.totalCost || p.totalCost || 0);
-
-    for (const metric of PROJECT_METRICS) {
-      const value = metric.value({ ...p, totalCost });
-      pushVal(indicators, p, dims, metric.label, 'project', value);
-    }
-
-    const groups = {};
-    categoryCostFacts
-      .filter(f => f.projectId === p.id && f.sourceId === fact.sourceId)
-      .forEach(f => { groups[f.payload?.category || UNSET] = Number(f.payload?.amount || 0); });
-    Object.entries(groups).forEach(([cat, val]) => {
-      pushVal(indicators, p, dims, `分项造价-${cat}(元)`, 'subitem', val, { category: cat });
-      pushVal(indicators, p, dims, `分项造价占比-${cat}(%)`, 'subitem', totalCost ? val / totalCost * 100 : 0, { category: cat });
+function categoryCosts(facts) {
+  const bySource = new Map();
+  facts.filter(fact => fact.factType === 'category_cost')
+    .sort((a, b) => factDate(a).localeCompare(factDate(b)))
+    .forEach(fact => {
+      const key = factSourceKey(fact);
+      if (!bySource.has(key)) bySource.set(key, new Map());
+      bySource.get(key).set(fact.payload?.category || UNSET, fact);
     });
+  return bySource;
+}
+
+function buildIndicators(samples, facts, filters, { excludeOutliers } = {}) {
+  const indicators = new Map();
+  const costs = categoryCosts(facts);
+  for (const row of samples) {
+    if (row.issues.length || !matchesReferenceFilters(row.dims, filters)) continue;
+    const { currency, taxStatus, costScope, region, year, stage, type, scale, structure } = row.dims;
+    const typeKey = [type, scale, structure].join(' / ');
+    const add = (metricKey, name, unit, value, category = '') => {
+      if (!Number.isFinite(value)) return;
+      const level = category ? 'subitem' : 'project';
+      const key = JSON.stringify([type, scale, structure, currency, taxStatus, costScope, region, year, stage, metricKey, category]);
+      if (!indicators.has(key)) {
+        indicators.set(key, {
+          key, typeKey, metricKey, metric: `${name}(${unit})`, unit, currency, taxStatus, costScope, region, year, stage, level, category, samples: [],
+        });
+      }
+      indicators.get(key).samples.push(evidence(row, value));
+    };
+    PROJECT_METRICS.forEach(metric => add(metric.key, metric.name, metricUnit(currency, metric.suffix), row[metric.key]));
+    for (const [category, fact] of costs.get(factSourceKey(row.fact)) || []) {
+      const amount = Number(fact.payload?.amount);
+      if (fact.status !== row.fact.status || !Number.isFinite(amount)) continue;
+      add('categoryCost', `分项造价-${category}`, metricUnit(currency), amount, category);
+      add('categoryShare', `分项造价占比-${category}`, '%', amount / row.totalCost * 100, category);
+    }
   }
-
-  const out = indicators.map(it => enrichIndicator({ ...it, excludeOutliers: !!options.excludeOutliers }));
-  await indicatorRepo.replaceAll(out);
-  return out;
+  return [...indicators.values()].map(indicator => summarizeIndicator(indicator, excludeOutliers));
 }
 
-function filterIndicators(indicators, filters = {}) {
-  return indicators.filter(it => {
-    const f = it.filters || {};
-    return ['type', 'scale', 'process', 'structure', 'region', 'year', 'stage'].every(k => !filters[k] || filters[k] === f[k]);
-  });
+export function analyzeReferenceSamples(projects, facts, filters = {}, options = {}) {
+  const samples = referenceProjectRows(projects, facts, options);
+  return { indicators: buildIndicators(samples, facts, filters, options), reviewItems: pendingRows(samples, filters) };
 }
 
-function benchmarkStatus(value, indicator) {
-  if (!indicator || !Number.isFinite(value)) return { label: '无样本', tone: 'gray', percentile: 0 };
-  const p25 = indicator.p25 || 0;
-  const p75 = indicator.p75 || 0;
-  const min = indicator.min || 0;
-  const max = indicator.max || 0;
-  const span = max - min || 1;
-  const percentile = Math.max(0, Math.min(100, Math.round((value - min) / span * 100)));
-  if (indicator.n < 3) return { label: '仅作参考', tone: 'yellow', percentile };
+function benchmarkStatus(value, indicator, needsReview = false) {
+  if (needsReview) return { label: '待核对', tone: 'gray', percentile: 0 };
+  if (!indicator || !Number.isFinite(value)) return { label: '无同口径样本', tone: 'gray', percentile: 0 };
+  const { p25, p75, min, max, n } = indicator;
+  const percentile = Math.max(0, Math.min(100, Math.round((value - min) / (max - min || 1) * 100)));
+  if (n < 3) return { label: '仅作参考', tone: 'yellow', percentile };
   if (value < p25) return { label: '偏低', tone: 'blue', percentile };
   if (value > p75) return { label: '偏高', tone: 'red', percentile };
   return { label: '合理区间', tone: 'green', percentile };
 }
 
-function sameBucketIndicators(indicators, project) {
-  const key = bucketKey(projectDims(project), 'core');
-  return indicators.filter(it => it.typeKey === key);
+function categoryTotals(lines) {
+  const groups = new Map();
+  for (const line of lines) {
+    const category = line.majorCategory || line.category || categoryGuess(line.name);
+    groups.set(category, (groups.get(category) || 0) + storedLineAmount(line));
+  }
+  return groups;
 }
 
-export async function benchmarkProject(projectId) {
-  const [projects, boq, indicators] = await Promise.all([projectRepo.all(), boqRepo.all(), indicatorRepo.all()]);
-  const project = projects.find(p => p.id === projectId);
-  if (!project) return null;
-  const pool = sameBucketIndicators(indicators, project);
-  const lines = boq.filter(b => b.projectId === projectId);
+export function compareReferenceProject(project, lines, samples, facts, filters = {}, options = {}) {
+  const snapshot = samples.find(row => row.project.id === project.id);
   const groups = categoryTotals(lines);
-  const total = Number(project.totalCost || 0) || Object.values(groups).reduce((a, b) => a + b, 0);
+  const total = positiveCost(project.totalCost) || positiveCost([...groups.values()].reduce((sum, amount) => sum + amount, 0));
+  const target = project.status === 'archived' && snapshot?.fact
+    ? snapshot : pricedProject(project, projectPricingBasis(project), total);
+  const { basis, dims } = target;
+  const reviewItems = [...target.issues];
+  if (!basis.type) reviewItems.push('项目类型待核对');
+  if (!target.totalCost && !reviewItems.includes('总造价待核对')) reviewItems.push('总造价待核对');
+  const peers = reviewItems.length ? [] : samples.filter(row => row.project.id !== project.id
+    && row.dims.region === dims.region
+    && Object.keys(PRICING_FIELDS).every(key => row.dims[key] === dims[key])
+    && BUSINESS_FIELDS.every(key => row.dims[key] === dims[key]));
+  const pool = buildIndicators(peers, facts, filters, options);
   const metrics = PROJECT_METRICS.map(metric => {
-    const value = metric.value({ ...project, totalCost: total });
-    const indicator = pool.find(it => it.metric === metric.label && it.level === 'project');
-    return { key: metric.key, label: metric.label, value, indicator, status: benchmarkStatus(value, indicator) };
-  });
-  const deviations = Object.entries(groups).map(([cat, amount]) => {
-    const indAmount = pool.find(it => it.metric === `分项造价-${cat}(元)`);
-    const median = indAmount?.median || 0;
+    const value = target[metric.key];
+    const indicator = Number.isFinite(value) ? pool.find(item => item.metricKey === metric.key) : undefined;
+    const unit = metricUnit(basis.currency, metric.suffix);
+    const scopeIssue = metric.key === 'areaCost' ? '建筑面积与费用范围待确认' : '日处理量与费用范围待确认';
+    const confirmed = metric.key === 'areaCost' ? basis.areaScopeConfirmed : basis.capacityScopeConfirmed;
+    const issue = metric.key !== 'totalCost' && !confirmed ? scopeIssue : '';
     return {
-      category: cat,
-      amount,
-      median,
-      delta: amount - median,
-      ratio: total ? amount / total * 100 : 0,
+      key: metric.key, label: `${metric.name}(${unit})`, unit, value, indicator, issue,
+      status: benchmarkStatus(value, indicator, Boolean(reviewItems.length || issue)),
     };
+  });
+  const deviations = [...groups.entries()].flatMap(([category, amount]) => {
+    const indicator = pool.find(item => item.metricKey === 'categoryCost' && item.category === category);
+    if (!indicator) return [];
+    return [{ category, amount, median: indicator.median, delta: amount - indicator.median, ratio: amount / target.totalCost * 100 }];
   }).sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
-  const main = metrics.find(m => m.key === 'totalCost') || metrics[0];
+  const main = metrics[0];
   return {
-    project,
-    dims: projectDims(project),
-    sampleCount: main?.indicator?.n || 0,
-    confidence: main?.indicator?.confidence || '无样本',
-    metrics,
-    deviations,
-    conclusion: conclusionFor(project, metrics, deviations),
+    project, dims, basis, reviewItems, sampleCount: main.indicator?.n || 0,
+    confidence: main.indicator?.confidence || '无样本', metrics, deviations,
+    conclusion: benchmarkConclusion(main, reviewItems),
   };
 }
 
-function conclusionFor(project, metrics, deviations) {
-  const total = metrics.find(m => m.key === 'totalCost');
-  const top = deviations.slice(0, 3).filter(d => Math.abs(d.delta) > 0);
-  if (!total?.indicator) return `${project.name || '当前项目'}暂无足够同类样本，建议先补充归档项目后再进行对标。`;
-  const diff = total.indicator.median ? (total.value - total.indicator.median) / total.indicator.median * 100 : 0;
-  const prefix = `${project.name || '当前项目'}总造价较同类中位数${diff >= 0 ? '高' : '低'} ${Math.abs(diff).toFixed(1)}%，判断为${total.status.label}。`;
-  const parts = top.map(d => `${d.category}${d.delta >= 0 ? '+' : ''}${d.delta.toLocaleString('zh-CN', { maximumFractionDigits: 0 })}元`).join('、');
-  return parts ? `${prefix} 主要偏差来自：${parts}。` : prefix;
+function benchmarkConclusion(total, reviewItems) {
+  if (reviewItems.length) return `待核对：${reviewItems.join('、')}。`;
+  if (!total.indicator) return '当前条件下没有同口径历史样本。';
+  const diff = (total.value - total.indicator.median) / total.indicator.median * 100;
+  return `本项目总造价较同类中位数${diff >= 0 ? '高' : '低'} ${Math.abs(diff).toFixed(1)}%，${total.status.label}。`;
 }
 
-export async function estimate(filters = {}, input = {}) {
-  const indicators = filterIndicators(await indicatorRepo.all(), filters);
-  const areaInd = indicators.find(i => i.metric === '单方造价(元/㎡)' && i.level === 'project');
-  const waterInd = indicators.find(i => i.metric === '单水造价(元/(m³·d))' && i.level === 'project');
-  const area = Number(input.area || 0);
-  const dailyCapacity = Number(input.dailyCapacity || 0);
-  const byArea = areaInd && area ? { low: areaInd.p25 * area, mid: areaInd.median * area, high: areaInd.p75 * area, n: areaInd.n } : null;
-  const byWater = waterInd && dailyCapacity ? { low: waterInd.p25 * dailyCapacity * 10000, mid: waterInd.median * dailyCapacity * 10000, high: waterInd.p75 * dailyCapacity * 10000, n: waterInd.n } : null;
-  return { byArea, byWater, areaInd, waterInd };
+export function estimateFromIndicators(indicators, input = {}) {
+  function results(key, scale) {
+    if (!Number.isFinite(scale) || scale <= 0) return [];
+    return indicators.filter(item => item.metricKey === key).map(item => ({
+      low: item.p25 * scale, mid: item.median * scale, high: item.p75 * scale,
+      n: item.n, currency: item.currency, indicator: item,
+    }));
+  }
+  return {
+    byArea: results('areaCost', Number(input.area)),
+    byWater: results('waterCost', Number(input.dailyCapacity) * 10000),
+  };
+}
+
+async function readReferenceData(options = {}) {
+  const [projects, facts, candidates] = await Promise.all([
+    projectRepo.all(), dataFactRepo.all(), options.includeCandidates ? dataCandidateRepo.all() : [],
+  ]);
+  return { projects, facts: [...facts, ...candidates] };
 }
 
 export const indicatorService = {
-  async list(filters = {}) { return filterIndicators(await indicatorRepo.all(), filters); },
-  async recompute(options) { return await recomputeIndicators(options); },
-  async benchmarkProject(projectId) { return await benchmarkProject(projectId); },
-  async estimate(filters, input) { return await estimate(filters, input); },
+  async list(filters = {}, options = {}) {
+    const { projects, facts } = await readReferenceData(options);
+    return analyzeReferenceSamples(projects, facts, filters, options).indicators;
+  },
+  async recompute(options = {}) {
+    const indicators = await this.list({}, options);
+    await indicatorRepo.replaceAll(indicators);
+    return indicators;
+  },
+  async benchmarkProject(projectId, filters = {}, options = {}) {
+    const [{ projects, facts }, lines] = await Promise.all([readReferenceData(), boqRepo.byProject(projectId)]);
+    const project = projects.find(item => item.id === projectId);
+    return project ? compareReferenceProject(project, lines, referenceProjectRows(projects, facts), facts, filters, options) : null;
+  },
+  async estimate(filters = {}, input = {}, options = {}) {
+    return estimateFromIndicators(await this.list(filters, options), input);
+  },
   async byTypeKey(typeKey) {
-    const all = await indicatorRepo.all();
-    return all.filter(i => i.typeKey === typeKey);
+    return (await this.list()).filter(indicator => indicator.typeKey === typeKey);
   },
   projectDims,
 };

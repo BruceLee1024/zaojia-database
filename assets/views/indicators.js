@@ -1,16 +1,18 @@
 // 视图：造价参考
-import { aggregateReferenceProjects, indicatorService, projectRegionLabel } from '../services/indicatorService.js?v=6.15';
+import { aggregateReferenceProjects, analyzeReferenceSamples, compareReferenceProject, estimateFromIndicators, indicatorService, referenceProjectRows } from '../services/indicatorService.js?v=6.15';
 import { dataEngineService } from '../services/dataEngineService.js?v=6.15';
 import { parseEstimatePrompt, explainIndicators } from '../services/aiAssistService.js?v=6.15';
-import { projectRepo, dataFactRepo, dataCandidateRepo, dataQualityReportRepo, dataJobRepo } from '../data/repository.js?v=6.15';
+import { boqRepo, projectRepo, dataFactRepo, dataCandidateRepo, dataQualityReportRepo, dataJobRepo } from '../data/repository.js?v=6.15';
 import { fmt, fmtMoney, esc, openModal, toast } from '../utils/dom.js?v=6.15';
 import { ensureChart } from '../utils/vendorLoader.js?v=6.15&build=20261117b';
+import { caseMoney, sampleEvidenceList, samplePricingLabel } from './indicatorEvidence.js?v=6.15';
 
 const state = {
   tab: 'cases',
-  filters: { type: '', scale: '', process: '', structure: '', region: '', year: '' },
+  filters: { type: '', scale: '', process: '', structure: '', region: '', year: '', stage: '', currency: '', taxStatus: '', costScope: '' },
   keyword: '',
   selectedFamily: '单水造价',
+  indicatorKey: '',
   excludeOutliers: false,
   benchmarkProjectId: '',
   estimate: { area: '', dailyCapacity: '' },
@@ -19,32 +21,60 @@ const state = {
   benchmarkQueueIds: [],
   regionLevel: 'province',
   businessDimension: 'type',
-  caseGroup: { dimension: '', value: '' },
 };
 
-let cache = { indicators: [], projects: [], archived: [], benchmark: null, queue: [], estimate: null, facts: [], candidates: [], reports: [], jobs: [] };
+let cache = { indicators: [], estimateIndicators: [], projects: [], archived: [], cases: [], reviewItems: [], benchmark: null, queue: [], estimate: null, facts: [], candidates: [], reports: [], jobs: [] };
+let lastParams;
 const chartState = { confidence: null, year: null };
 const favoriteKeys = new Set(readFavorites());
 
 export async function render(workspace = document.getElementById('workspace')) {
   const params = window.__app?.state?.routeParams || {};
-  if (params.keyword != null) state.keyword = params.keyword;
-  if (params.selectedFamily) state.selectedFamily = params.selectedFamily;
-  if (params.benchmarkProjectId) state.benchmarkProjectId = params.benchmarkProjectId;
-  if (params.filters) state.filters = { ...state.filters, ...params.filters };
-  await indicatorService.recompute(scopeOptions());
-  cache.projects = await projectRepo.all();
-  cache.archived = cache.projects.filter(p => p.status === 'archived');
-  [cache.facts, cache.candidates, cache.reports, cache.jobs] = await Promise.all([dataFactRepo.all(), dataCandidateRepo.all(), dataQualityReportRepo.all(), dataJobRepo.all()]);
-  cache.indicators = await indicatorService.list(state.filters);
-  if (!state.benchmarkProjectId) {
-    state.benchmarkProjectId = (cache.projects.find(p => p.status === 'doing') || cache.archived[0] || cache.projects[0] || {}).id || '';
+  if (params !== lastParams) {
+    lastParams = params;
+    if (params.keyword != null) state.keyword = params.keyword;
+    if (params.selectedFamily) state.selectedFamily = params.selectedFamily;
+    if (params.tab) state.tab = params.tab;
+    if (params.estimate) state.estimate = { ...state.estimate, ...params.estimate };
+    if (params.benchmarkProjectId) {
+      state.benchmarkProjectId = params.benchmarkProjectId;
+      if (!state.benchmarkQueueIds.includes(params.benchmarkProjectId)) state.benchmarkQueueIds.push(params.benchmarkProjectId);
+    }
+    if (params.filters) state.filters = { ...state.filters, ...params.filters };
   }
-  if (state.benchmarkProjectId && !state.benchmarkQueueIds.length) state.benchmarkQueueIds = [state.benchmarkProjectId];
+  [cache.projects, cache.facts, cache.candidates, cache.reports, cache.jobs] = await Promise.all([
+    projectRepo.all(), dataFactRepo.all(), dataCandidateRepo.all(), dataQualityReportRepo.all(), dataJobRepo.all(),
+  ]);
+  cache.archived = cache.projects.filter(p => p.status === 'archived');
+  cache.cases = referenceProjectRows(cache.archived, cache.facts);
+  const formalOptions = { excludeOutliers: state.excludeOutliers };
+  const formal = analyzeReferenceSamples(cache.archived, cache.facts, state.filters, formalOptions);
+  const analysis = state.scope === 'formal' ? formal
+    : analyzeReferenceSamples(cache.projects, [...cache.facts, ...cache.candidates], state.filters, scopeOptions());
+  cache.indicators = analysis.indicators;
+  cache.reviewItems = state.tab === 'indicators' ? analysis.reviewItems : formal.reviewItems;
+  cache.estimateIndicators = formal.indicators;
+  if (!cache.projects.some(project => project.id === state.benchmarkProjectId)) {
+    state.benchmarkProjectId = (cache.projects.find(p => p.status === 'doing') || cache.archived[0] || cache.projects[0] || {}).id || '';
+    if (state.benchmarkProjectId && !state.benchmarkQueueIds.length) state.benchmarkQueueIds = [state.benchmarkProjectId];
+  }
   state.benchmarkQueueIds = state.benchmarkQueueIds.filter(id => cache.projects.some(project => project.id === id));
-  cache.benchmark = state.benchmarkProjectId ? await indicatorService.benchmarkProject(state.benchmarkProjectId) : null;
-  cache.queue = (await Promise.all(state.benchmarkQueueIds.map(id => indicatorService.benchmarkProject(id)))).filter(Boolean);
-  cache.estimate = await indicatorService.estimate(state.filters, state.estimate);
+  if (state.tab === 'indicators') {
+    const targetIds = new Set([...state.benchmarkQueueIds, state.benchmarkProjectId]);
+    const linesByProject = new Map();
+    for (const line of await boqRepo.all()) {
+      if (!targetIds.has(line.projectId)) continue;
+      if (!linesByProject.has(line.projectId)) linesByProject.set(line.projectId, []);
+      linesByProject.get(line.projectId).push(line);
+    }
+    const compare = id => {
+      const project = cache.projects.find(item => item.id === id);
+      return project ? compareReferenceProject(project, linesByProject.get(id) || [], cache.cases, cache.facts, state.filters, formalOptions) : null;
+    };
+    cache.queue = state.benchmarkQueueIds.map(compare).filter(Boolean);
+    cache.benchmark = cache.queue.find(item => item.project.id === state.benchmarkProjectId) || compare(state.benchmarkProjectId);
+  }
+  cache.estimate = estimateFromIndicators(cache.estimateIndicators, state.estimate);
   if (state.tab === 'overview') state.tab = 'cases';
 
   expose(workspace);
@@ -88,8 +118,7 @@ function expose(workspace) {
   window.__indicators = {
     tab: async tab => { state.tab = tab; await render(); },
     aggregateBy: async (kind, value) => { state[kind === 'region' ? 'regionLevel' : 'businessDimension'] = value; await render(); },
-    openGroup: async (dimension, value) => { state.caseGroup = { dimension, value }; state.tab = 'cases'; await render(); },
-    clearCaseGroup: async () => { state.caseGroup = { dimension: '', value: '' }; await render(); },
+    openGroup: index => showAggregationSamples(state.tab, index),
     recompute: async () => { await indicatorService.recompute(scopeOptions()); toast('指标已重算', 'success'); await render(); },
     setScope: async value => { state.scope = value; await render(); },
     setDecisionScope: async value => {
@@ -97,10 +126,19 @@ function expose(workspace) {
       else state.scope = value;
       await render();
     },
-    setFilter: async (name, value) => { state.filters[name] = state.filters[name] === value ? '' : value; await render(); },
+    setFilter: async (name, value) => { state.filters[name] = value; await render(); },
     updateKeyword: async value => { state.keyword = value; await render(); },
-    selectFamily: async family => { state.selectedFamily = family; await render(); },
-    addEstimate: () => toast('已加入估算参考，可在快速估算中继续调整', 'success'),
+    selectFamily: async family => { state.selectedFamily = family; state.indicatorKey = ''; await render(); },
+    selectIndicator: async index => { state.indicatorKey = cache.indicators[index]?.key || ''; await render(); },
+    addEstimate: async index => {
+      const indicator = cache.indicators[index];
+      if (!indicator) return;
+      const { currency, taxStatus, costScope, region, year, stage } = indicator;
+      const { type, scale, structure } = indicator.samples[0].dims;
+      Object.assign(state.filters, { currency, taxStatus, costScope, region, year, stage, type, scale, structure });
+      state.tab = 'estimate';
+      await render();
+    },
     parseEstimate: async () => {
       const text = workspace.querySelector('#estimatePrompt')?.value || '';
       const result = parseEstimatePrompt(text);
@@ -117,6 +155,7 @@ function expose(workspace) {
     showMouth: () => showIndicatorMouth(),
     drill: idx => drill(cache.indicators[idx]),
     selectProject: async value => { state.benchmarkProjectId = value; await render(); },
+    showBenchmark: id => showBenchmarkDetails(cache.queue.find(item => item.project.id === id)),
     queueAdd: async () => {
       if (!state.benchmarkProjectId) return toast('请先选择项目', 'error');
       if (state.benchmarkQueueIds.includes(state.benchmarkProjectId)) return toast('该项目已在对标队列中');
@@ -134,7 +173,12 @@ function expose(workspace) {
       render();
     },
     exportCurrent: () => exportCurrentIndicators(),
-    updateEstimate: async (field, value) => { state.estimate[field] = value; await render(); },
+    updateEstimate: (field, value) => {
+      state.estimate[field] = value;
+      cache.estimate = estimateFromIndicators(cache.estimateIndicators, state.estimate);
+      const results = workspace.querySelector('#estimateResults');
+      if (results) results.innerHTML = estimateResults();
+    },
     sampleFilter: async (field, value) => { state.sample[field] = value; await render(); },
     promote: async id => { await dataEngineService.promoteCandidates([id]); toast('已确认记录可用于造价参考', 'success'); await render(); },
     lineage: id => showLineage(id),
@@ -153,8 +197,8 @@ function referenceTabs() {
   const formalCases = referenceCaseRows().length;
   const tabs = [
     ['cases', 'inventory_2', '项目案例', `${formalCases} 个`],
-    ['region', 'location_on', '地区聚合', `${aggregateReferenceProjects(cache.archived, cache.facts, state.regionLevel).length} 组`],
-    ['business', 'apartment', '业态聚合', `${aggregateReferenceProjects(cache.archived, cache.facts, state.businessDimension).length} 组`],
+    ['region', 'location_on', '地区聚合', `${aggregationGroups('region').length} 组`],
+    ['business', 'apartment', '业态聚合', `${aggregationGroups('business').length} 组`],
     ['indicators', 'analytics', '指标分析', `${cache.indicators.length} 组`],
     ['estimate', 'calculate', '快速估算', '区间测算'],
     ['samples', 'database', '样本治理', `${cache.candidates.length} 待检查`],
@@ -168,80 +212,141 @@ function referenceTabs() {
 function referencePanel() {
   if (state.tab === 'region') return aggregationView('region');
   if (state.tab === 'business') return aggregationView('business');
-  if (state.tab === 'indicators') return `<div role="tabpanel" aria-label="指标分析" class="space-y-3">${decisionFilters()}${decisionCanvas()}<section class="card p-0 overflow-hidden">${benchmarkQueue()}</section></div>`;
-  if (state.tab === 'estimate') return `<div role="tabpanel" aria-label="快速估算" class="space-y-3">${estimateFilterBar()}${estimateView()}</div>`;
+  if (state.tab === 'indicators') return `<div role="tabpanel" aria-label="指标分析" class="space-y-3">${decisionFilters()}${reviewNotice()}${decisionCanvas()}<section class="card p-0 overflow-hidden">${benchmarkQueue()}</section></div>`;
+  if (state.tab === 'estimate') return `<div role="tabpanel" aria-label="快速估算" class="space-y-3">${pricingFilters()}${reviewNotice()}${estimateView()}</div>`;
   if (state.tab === 'samples') return `<div role="tabpanel" aria-label="样本治理" class="space-y-3">${trustExplainer()}${samplesView()}</div>`;
   return casesView();
 }
 
 function referenceCaseRows() {
-  const projectMap = new Map(cache.archived.map(project => [project.id, project]));
-  const latest = new Map();
-  cache.facts
-    .filter(fact => fact.status === 'formal' && fact.sourceType === 'archived_project' && fact.factType === 'project_cost' && projectMap.has(fact.projectId))
-    .sort((a, b) => String(a.updatedAt || a.createdAt || '').localeCompare(String(b.updatedAt || b.createdAt || '')))
-    .forEach(fact => latest.set(fact.projectId, fact));
   const keyword = String(state.keyword || '').trim().toLowerCase();
-  return [...latest.entries()].map(([projectId, fact]) => {
-    const project = projectMap.get(projectId);
-    const totalCost = Number(fact.payload?.totalCost || 0);
-    const area = Number(project.area || project.buildingArea || 0);
-    const capacity = Number(project.dailyCapacity || 0);
-    return { project, fact, totalCost, areaCost: area ? totalCost / area : null, waterCost: capacity ? totalCost / (capacity * 10000) : null };
-  }).filter(row => row.totalCost > 0)
-    .filter(row => !keyword || [row.project.name, row.project.type, row.project.scale, row.project.structure, row.project.process, projectRegionLabel(row.project)].filter(Boolean).join(' ').toLowerCase().includes(keyword))
-    .filter(row => !state.caseGroup.value || referenceDimension(row.project, state.caseGroup.dimension) === state.caseGroup.value)
-    .sort((a, b) => b.totalCost - a.totalCost);
+  return cache.cases.filter(row => {
+    const { project, dims } = row;
+    const text = [project.name, project.code, ...Object.values(dims)].filter(Boolean).join(' ').toLowerCase();
+    return !keyword || text.includes(keyword);
+  });
 }
 
 function casesView() {
   const rows = referenceCaseRows();
-  const regions = new Set(rows.map(row => projectRegionLabel(row.project, 'province')).filter(value => value !== '未填写'));
-  const types = new Set(rows.map(row => row.project.type).filter(Boolean));
-  const medianCost = median(rows.map(row => row.totalCost));
+  const regions = new Set(rows.map(row => row.dims.province).filter(value => value !== '未填写'));
+  const types = new Set(rows.map(row => row.basis.type).filter(Boolean));
   return `<div role="tabpanel" aria-label="项目案例" class="space-y-3">
-    <section class="grid grid-cols-2 gap-3 lg:grid-cols-4">${summaryCard('可用案例', rows.length, '个')}${summaryCard('覆盖地区', regions.size, '个')}${summaryCard('覆盖业态', types.size, '类')}${summaryCard('案例总造价中位数', fmtMoney(medianCost), '')}</section>
-    <section class="card p-3"><div class="flex flex-col gap-2 lg:flex-row lg:items-center"><label class="relative block min-w-0 lg:w-80"><input value="${esc(state.keyword)}" onchange="window.__indicators.updateKeyword(this.value)" onkeydown="if(event.key==='Enter') window.__indicators.updateKeyword(this.value)" type="search" placeholder="搜索案例名称、地区、业态或工艺" class="h-9 w-full rounded border border-slate-300 bg-white pl-9 pr-3 text-sm"/><span class="material-symbols-outlined absolute left-3 top-2.5 text-[17px] text-slate-400">search</span></label>${state.caseGroup.value ? `<span class="inline-flex h-9 items-center gap-2 rounded border border-teal-200 bg-teal-50 px-3 text-xs text-teal-800">聚合筛选：${esc(state.caseGroup.value)}<button onclick="window.__indicators.clearCaseGroup()" title="清除聚合筛选"><span class="material-symbols-outlined text-[15px]">close</span></button></span>` : ''}<div class="flex-1"></div><button onclick="window.__app.go('projects')" class="h-9 rounded border border-slate-300 bg-white px-3 text-sm text-slate-700">管理项目案例</button></div></section>
-    <section class="card p-0 overflow-hidden"><div class="overflow-auto"><table class="w-full min-w-[1100px] text-sm"><thead class="bg-slate-50 text-left text-xs text-slate-500"><tr><th class="px-4 py-3">案例项目</th><th class="px-3">地区</th><th class="px-3">业态 / 规模</th><th class="px-3">结构 / 工艺</th><th class="px-3 text-right">总造价</th><th class="px-3 text-right">单方造价</th><th class="px-3 text-right">单水造价</th><th class="px-4 text-right">操作</th></tr></thead><tbody>${rows.length ? rows.map(caseRow).join('') : `<tr><td colspan="8" class="py-16 text-center"><div class="font-medium text-slate-600">当前没有可用案例</div><div class="mt-1 text-xs text-slate-400">只有已收录且形成正式造价事实的项目才会进入聚合分析。</div><button onclick="window.__app.go('projects')" class="mt-4 h-9 rounded border border-teal-300 bg-teal-50 px-3 text-sm text-teal-700">去收录项目案例</button></td></tr>`}</tbody></table></div></section>
+    <section class="grid grid-cols-2 gap-3 lg:grid-cols-4">${summaryCard('已收录案例', rows.length, '个')}${summaryCard('覆盖省份', regions.size, '个')}${summaryCard('覆盖业态', types.size, '类')}${summaryCard('总造价待核对', rows.filter(row => row.issues.length).length, '个')}</section>
+    <section class="card p-3 flex flex-wrap items-center gap-2">
+      <label class="relative block min-w-0 flex-1 lg:flex-none lg:w-80">
+        <input aria-label="搜索案例" value="${esc(state.keyword)}" onchange="window.__indicators.updateKeyword(this.value)" onkeydown="if(event.key==='Enter' && !event.isComposing) window.__indicators.updateKeyword(this.value)" type="search" placeholder="搜索案例名称、地区、业态或工艺" class="h-9 w-full rounded border border-slate-300 bg-white pl-9 pr-3 text-sm"/>
+        <span class="material-symbols-outlined absolute left-3 top-2.5 text-[17px] text-slate-400">search</span>
+      </label>
+      <div class="flex-1"></div>
+      <button onclick="window.__app.go('projects')" class="h-9 rounded border border-slate-300 bg-white px-3 text-sm text-slate-700">管理项目案例</button>
+    </section>
+    <section class="card p-0 overflow-hidden"><div class="overflow-auto"><table class="w-full min-w-[1040px] text-sm">
+      <thead class="bg-slate-50 text-left text-xs text-slate-500"><tr><th scope="col" class="px-4 py-3">案例项目</th><th scope="col" class="px-3">计价口径</th><th scope="col" class="px-3">业态 / 规模</th><th scope="col" class="px-3 text-right">总造价</th><th scope="col" class="px-3 text-right">单方造价</th><th scope="col" class="px-3 text-right">单水造价</th></tr></thead>
+      <tbody>${rows.map(caseRow).join('') || '<tr><td colspan="6" class="py-16 text-center text-slate-500">当前没有符合条件的案例</td></tr>'}</tbody>
+    </table></div></section>
   </div>`;
 }
 
 function caseRow(row) {
-  const project = row.project;
-  return `<tr class="border-t border-slate-100 hover:bg-slate-50"><td class="px-4 py-3"><div class="font-medium text-slate-900">${esc(project.name || '未命名项目')}</div><div class="mt-1 text-xs text-slate-400">${esc(project.code || project.priceYear || '-')}</div></td><td class="px-3 py-3 text-slate-600">${esc(projectRegionLabel(project))}</td><td class="px-3 py-3"><div>${esc(project.type || '未填写')}</div><div class="mt-1 text-xs text-slate-400">${esc(project.scale || '未填写规模')}</div></td><td class="px-3 py-3"><div>${esc(project.structure || '未填写')}</div><div class="mt-1 text-xs text-slate-400">${esc(project.process || project.processType || '未填写工艺')}</div></td><td class="px-3 py-3 text-right font-medium tabular-nums">${fmtMoney(row.totalCost)}</td><td class="px-3 py-3 text-right tabular-nums">${Number.isFinite(row.areaCost) ? `${fmt(row.areaCost)} 元/㎡` : '-'}</td><td class="px-3 py-3 text-right tabular-nums">${Number.isFinite(row.waterCost) ? `${fmt(row.waterCost)} 元/(m³·d)` : '-'}</td><td class="px-4 py-3 text-right"><button onclick="window.__app.go('projects',{projectId:'${escAttr(project.id)}'})" class="text-xs text-teal-700 hover:underline">查看项目</button></td></tr>`;
+  const { project, basis, dims } = row;
+  const area = !row.issues.length && Number.isFinite(row.areaCost) ? `${caseMoney(row.areaCost, dims.currency)}/㎡` : basis.area ? '待核对' : '—';
+  const water = !row.issues.length && Number.isFinite(row.waterCost) ? `${caseMoney(row.waterCost, dims.currency)}/(m³·d)` : basis.dailyCapacity ? '待核对' : '—';
+  return `<tr class="border-t border-slate-100 align-top hover:bg-slate-50">
+    <td class="px-4 py-3">
+      <div class="font-medium text-slate-900">${esc(project.name || '未命名项目')}</div>
+      <button type="button" data-case-project="${esc(project.id)}" onclick="window.__app.go('projects',{keyword:this.dataset.caseProjectName})" data-case-project-name="${esc(project.name || '')}" class="mt-1 text-xs text-teal-700 hover:underline">查看项目</button>
+    </td>
+    <td class="px-3 py-3 text-slate-600"><div>${esc(samplePricingLabel(dims, basis.pricingDate))}</div>
+      ${row.issues.length ? `<div class="mt-1 text-xs text-amber-700">${esc(row.issues.join('、'))}</div>` : ''}</td>
+    <td class="px-3 py-3 text-slate-600">${esc(dims.type)} · ${esc(dims.scale)}<div class="mt-1 text-xs">${esc(dims.structure)} · ${esc(dims.process)}</div></td>
+    <td class="whitespace-nowrap px-3 py-3 text-right font-medium tabular-nums">${caseMoney(row.totalCost, dims.currency)}</td>
+    <td class="whitespace-nowrap px-3 py-3 text-right tabular-nums">${area}</td>
+    <td class="whitespace-nowrap px-3 py-3 text-right tabular-nums">${water}</td>
+  </tr>`;
+}
+
+function aggregationGroups(kind) {
+  const dimension = kind === 'region' ? state.regionLevel : state.businessDimension;
+  return aggregateReferenceProjects(cache.archived, cache.facts, dimension, state.filters);
 }
 
 function aggregationView(kind) {
   const isRegion = kind === 'region';
   const dimension = isRegion ? state.regionLevel : state.businessDimension;
-  const choices = isRegion ? [['province', '省份'], ['city', '城市'], ['district', '区县']] : [['type', '项目类型'], ['scale', '规模'], ['structure', '结构形式'], ['process', '工艺'], ['year', '年份']];
-  const groups = aggregateReferenceProjects(cache.archived, cache.facts, dimension);
+  const choices = isRegion ? [['province', '省份'], ['city', '城市'], ['district', '区县']] : [['type', '项目类型'], ['scale', '规模'], ['structure', '结构形式'], ['process', '工艺'], ['year', '计价年份'], ['stage', '计价阶段']];
+  const groups = aggregationGroups(kind);
   const sampleCount = groups.reduce((sum, group) => sum + group.count, 0);
-  const maxCount = Math.max(1, ...groups.map(group => group.count));
   return `<div role="tabpanel" aria-label="${isRegion ? '地区聚合' : '业态聚合'}" class="space-y-3">
-    <section class="card p-3"><div class="flex flex-col gap-3 lg:flex-row lg:items-center"><div><h2 class="font-semibold text-slate-900">${isRegion ? '地区造价聚合' : '业态造价聚合'}</h2><p class="mt-1 text-xs text-slate-500">基于已收录案例的正式造价事实，按${isRegion ? '行政区域' : '项目属性'}汇总。</p></div><div class="flex-1"></div><div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-1">${choices.map(([value, label]) => `<button onclick="window.__indicators.aggregateBy('${kind}','${value}')" class="h-8 rounded-md border px-3 text-xs ${dimension === value ? 'border-teal-200 bg-white text-teal-800' : 'border-transparent text-slate-500 hover:bg-white'}">${label}</button>`).join('')}</div></div></section>
-    <section class="grid grid-cols-3 gap-3">${summaryCard('聚合分组', groups.length, '组')}${summaryCard('纳入样本', sampleCount, '个')}${summaryCard('样本最多分组', groups[0]?.key || '-', groups[0] ? `${groups[0].count} 个` : '')}</section>
-    <section class="card p-0 overflow-hidden"><div class="overflow-auto"><table class="w-full min-w-[1120px] text-sm"><thead class="bg-slate-50 text-left text-xs text-slate-500"><tr><th class="px-4 py-3">${choices.find(item => item[0] === dimension)?.[1] || '分组'}</th><th class="w-44 px-3">样本构成</th><th class="px-3 text-right">总造价中位数</th><th class="px-3 text-right">P25—P75 区间</th><th class="px-3 text-right">单方造价中位数</th><th class="px-3 text-right">单水造价中位数</th><th class="px-3 text-right">指标覆盖</th><th class="px-4 text-right">操作</th></tr></thead><tbody>${groups.length ? groups.map(group => aggregationRow(group, maxCount, dimension)).join('') : `<tr><td colspan="8" class="py-16 text-center"><div class="font-medium text-slate-600">暂无可聚合数据</div><div class="mt-1 text-xs text-slate-400">请先收录包含${isRegion ? '省、市、区县信息' : '项目类型、规模或结构信息'}的案例。</div></td></tr>`}</tbody></table></div></section>
+    ${pricingFilters()}
+    ${reviewNotice()}
+    <section class="card p-3 flex flex-wrap items-center gap-3">
+      <h2 class="font-semibold text-slate-900">${isRegion ? '地区造价聚合' : '业态造价聚合'}</h2>
+      <span class="text-xs text-slate-500">纳入 ${sampleCount} 个案例</span>
+      <div class="flex-1"></div>
+      <div class="inline-flex flex-wrap rounded-lg border border-slate-200 bg-slate-50 p-1">${choices.map(([value, label]) => `<button onclick="window.__indicators.aggregateBy('${kind}','${value}')" aria-pressed="${dimension === value}" class="h-8 rounded-md border px-3 text-xs ${dimension === value ? 'border-teal-200 bg-white text-teal-800' : 'border-transparent text-slate-500 hover:bg-white'}">${label}</button>`).join('')}</div>
+    </section>
+    <section class="card p-0 overflow-hidden"><div class="overflow-auto"><table class="w-full min-w-[1040px] text-sm">
+      <thead class="bg-slate-50 text-left text-xs text-slate-500"><tr><th scope="col" class="px-4 py-3">${choices.find(item => item[0] === dimension)?.[1] || '分组'}</th><th scope="col" class="px-3">样本</th><th scope="col" class="px-3 text-right">总造价中位数</th><th scope="col" class="px-3 text-right">P25–P75 区间</th><th scope="col" class="px-3 text-right">单方造价中位数</th><th scope="col" class="px-3 text-right">单水造价中位数</th><th scope="col" class="px-4 text-right">依据</th></tr></thead>
+      <tbody>${groups.map(aggregationRow).join('') || '<tr><td colspan="7" class="py-16 text-center text-slate-500">当前条件下没有可聚合案例</td></tr>'}</tbody>
+    </table></div></section>
   </div>`;
 }
 
-function aggregationRow(group, maxCount, dimension) {
-  const coverage = Math.max(group.areaCoverage, group.waterCoverage);
-  return `<tr class="border-t border-slate-100 hover:bg-slate-50"><td class="px-4 py-3"><div class="font-medium text-slate-900">${esc(group.key)}</div><div class="mt-1 text-xs text-slate-400">${group.count < 3 ? '样本不足，仅作参考' : '可用于区间比较'}</div></td><td class="px-3 py-3"><div class="flex items-center gap-2"><div class="h-2 flex-1 overflow-hidden rounded bg-slate-100"><div class="h-2 rounded bg-teal-500" style="width:${Math.max(6, group.count / maxCount * 100)}%"></div></div><span class="w-12 text-right text-xs tabular-nums text-slate-500">${group.count} 个</span></div></td><td class="px-3 py-3 text-right font-medium tabular-nums">${fmtMoney(group.total?.median || 0)}</td><td class="px-3 py-3 text-right text-xs tabular-nums text-slate-600">${fmtMoney(group.total?.p25 || 0)}—${fmtMoney(group.total?.p75 || 0)}</td><td class="px-3 py-3 text-right tabular-nums">${group.area ? `${fmt(group.area.median)} 元/㎡` : '-'}</td><td class="px-3 py-3 text-right tabular-nums">${group.water ? `${fmt(group.water.median)} 元/(m³·d)` : '-'}</td><td class="px-3 py-3 text-right"><span class="badge ${coverage >= .7 ? 'badge-green' : coverage ? 'badge-yellow' : 'badge-gray'}">${fmt(coverage * 100)}%</span></td><td class="px-4 py-3 text-right"><button onclick="window.__indicators.openGroup('${dimension}','${escAttr(group.key)}')" class="text-xs text-teal-700 hover:underline">查看案例</button></td></tr>`;
+function aggregationRow(group, index) {
+  const { currency } = group;
+  const bases = new Set(group.samples.map(sample => JSON.stringify([sample.dims.region, sample.dims.year, sample.dims.stage])));
+  return `<tr class="border-t border-slate-100">
+    <td class="px-4 py-3"><div class="font-medium text-slate-900">${esc(group.key)}</div><div class="mt-1 text-xs text-slate-500">${esc([currency, group.taxStatus, group.costScope].join(' · '))}</div></td>
+    <td class="px-3 py-3 tabular-nums">${group.count} 个${bases.size > 1 ? `<div class="text-xs text-slate-500">${bases.size} 种地区 / 年份 / 阶段组合</div>` : ''}</td>
+    <td class="whitespace-nowrap px-3 py-3 text-right font-medium tabular-nums">${caseMoney(group.total.median, currency)}</td>
+    <td class="whitespace-nowrap px-3 py-3 text-right text-xs tabular-nums text-slate-600">${caseMoney(group.total.p25, currency)} – ${caseMoney(group.total.p75, currency)}</td>
+    <td class="whitespace-nowrap px-3 py-3 text-right tabular-nums">${group.area ? `${caseMoney(group.area.median, currency)}/㎡<div class="text-xs text-slate-500">${group.area.n} 个</div>` : '—'}</td>
+    <td class="whitespace-nowrap px-3 py-3 text-right tabular-nums">${group.water ? `${caseMoney(group.water.median, currency)}/(m³·d)<div class="text-xs text-slate-500">${group.water.n} 个</div>` : '—'}</td>
+    <td class="whitespace-nowrap px-4 py-3 text-right"><button onclick="window.__indicators.openGroup(${index})" class="text-xs text-teal-700 hover:underline">查看入选项目</button></td>
+  </tr>`;
 }
 
-function estimateFilterBar() {
-  return `<section class="card p-3"><div class="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm"><span class="text-xs font-medium text-slate-500">估算口径</span>${chipGroup('项目类型', 'type', ['', ...uniqueValues('type').slice(0, 4)])}${chipGroup('结构', 'structure', ['', ...uniqueValues('structure').slice(0, 4)])}${chipGroup('地区', 'region', ['', ...uniqueValues('region').slice(0, 4)])}<button onclick="window.__indicators.recompute()" class="ml-auto h-9 rounded border border-slate-300 bg-white px-3 text-sm text-slate-700"><span class="material-symbols-outlined mr-1 align-[-3px] text-[16px]">refresh</span>重算指标</button></div></section>`;
+function showAggregationSamples(kind, index) {
+  const group = aggregationGroups(kind)[index];
+  if (!group) return;
+  const sections = [
+    ['总造价', group.samples, ''],
+    ['单方造价', group.areaSamples, '/㎡'],
+    ['单水造价', group.waterSamples, '/(m³·d)'],
+  ];
+  openModal('聚合入选项目', `<div class="space-y-4">${sections.map(([label, samples, suffix]) => `
+    <section><h3 class="font-medium">${label}（${samples.length} 个）</h3>${sampleEvidenceList(samples, sample => caseMoney(sample.value, group.currency) + suffix)}</section>
+  `).join('')}</div>`);
 }
 
-function referenceDimension(project, dimension) {
-  if (['province', 'city', 'district'].includes(dimension)) return projectRegionLabel(project, dimension);
-  return indicatorService.projectDims(project)[dimension] || '未填写';
+function pricingFilters(withCard = true) {
+  const fields = [
+    ['currency', '币种'], ['region', '地区'], ['year', '计价年份'], ['stage', '计价阶段'], ['taxStatus', '含税状态'], ['costScope', '费用范围'],
+    ['type', '项目类型'], ['scale', '规模'], ['process', '工艺'], ['structure', '结构'],
+  ];
+  return `<div class="${withCard ? 'card p-3' : 'mt-3'} grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+    ${fields.map(([key, label]) => {
+      const values = uniqueValues(key);
+      const current = state.filters[key];
+      if (current && !values.includes(current)) values.unshift(current);
+      return `<div class="min-w-0">
+        <label for="reference-filter-${key}" class="block text-xs font-medium text-slate-500">${label}</label>
+        <select id="reference-filter-${key}" name="${key}" onchange="window.__indicators.setFilter(this.name,this.value)" class="mt-1 h-9 w-full rounded border border-slate-300 bg-white px-2 text-sm">
+          <option value="">全部</option>
+          ${values.map(value => `<option value="${esc(value)}" ${current === value ? 'selected' : ''}>${esc(value)}</option>`).join('')}
+        </select>
+      </div>`;
+    }).join('')}
+  </div>`;
 }
 
-function median(values = []) {
-  const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
-  return sorted.length ? sorted[Math.floor((sorted.length - 1) / 2)] : 0;
+function reviewNotice() {
+  if (!cache.reviewItems.length) return '';
+  return `<details class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+    <summary class="cursor-pointer font-medium">计价口径待核对（${cache.reviewItems.length} 个项目）</summary>
+    <ul class="mt-2 space-y-2 text-xs leading-5">${cache.reviewItems.map(({ project, reasons }) => `<li><span class="font-medium">${esc(project.name || '未命名项目')}</span> · ${esc(reasons.join('、'))}</li>`).join('')}</ul>
+  </details>`;
 }
 
 function scopeOptions() {
@@ -253,13 +358,13 @@ function scopeOptions() {
 }
 
 function uniqueValues(key) {
-  const vals = cache.archived.map(p => indicatorService.projectDims(p)[key]).filter(Boolean);
-  return [...new Set(vals)].filter(v => v !== '未填写').sort();
+  const values = cache.cases.flatMap(({ dims }) => key === 'region' ? [dims.province, dims.city, dims.region] : [dims[key]]);
+  return [...new Set(values)].filter(value => value && value !== '未填写').sort();
 }
 
 function decisionHeader() {
   const rows = filteredDecisionIndicators();
-  const sampleIds = new Set(referenceCaseRows().map(row => row.project.id));
+  const sampleIds = new Set(rows.flatMap(({ it }) => it.sampleProjectIds));
   const reference = rows.filter(({ it }) => it.confidence === '仅参考').length;
   return `<section class="flex flex-col 2xl:flex-row 2xl:items-end 2xl:justify-between gap-3">
     <div>
@@ -305,12 +410,7 @@ function decisionFilters() {
         </button>
       </div>
     </div>
-    <div class="mt-3 flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
-      ${chipGroup('项目类型', 'type', ['', ...uniqueValues('type').slice(0, 3)])}
-      ${chipGroup('工艺', 'process', ['', ...uniqueValues('process').slice(0, 3)])}
-      ${chipGroup('结构', 'structure', ['', ...uniqueValues('structure').slice(0, 3)])}
-      ${chipGroup('年份', 'year', ['', ...uniqueValues('year').slice(0, 3)])}
-    </div>
+    ${pricingFilters(false)}
   </section>`;
 }
 
@@ -319,28 +419,13 @@ function scopeSegment(value, label) {
   return `<button onclick="window.__indicators.setDecisionScope('${value}')" class="h-8 rounded px-4 text-sm ${active ? 'brand-bg text-white shadow-sm' : 'text-slate-600 hover:bg-white'}">${label}</button>`;
 }
 
-function chipGroup(label, name, values) {
-  return `<div class="flex items-center gap-2 min-w-0">
-    <span class="text-xs font-medium text-slate-500 shrink-0">${label}</span>
-    <div class="flex flex-wrap gap-1.5">
-      ${values.map(value => filterChip(name, value)).join('')}
-    </div>
-  </div>`;
-}
-
-function filterChip(name, value) {
-  const active = (state.filters[name] || '') === value;
-  const label = value || '全部';
-  return `<button onclick="window.__indicators.setFilter('${name}','${escAttr(value)}')" class="rounded-lg border px-2.5 py-1 text-xs ${active ? 'border-teal-300 bg-teal-50 text-teal-700' : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'}">${esc(label)}</button>`;
-}
-
 function filteredDecisionIndicators() {
   const keyword = String(state.keyword || '').trim().toLowerCase();
   return cache.indicators
     .map((it, index) => ({ it, index }))
     .filter(({ it }) => {
       if (!keyword) return true;
-      const text = [it.metric, it.typeKey, it.category, it.confidence].filter(Boolean).join(' ').toLowerCase();
+      const text = [it.metric, it.typeKey, it.category, it.confidence, it.currency, it.costScope, ...it.samples.map(sample => sample.projectName)].filter(Boolean).join(' ').toLowerCase();
       return text.includes(keyword);
     })
     .sort((a, b) => familyOrder(metricFamily(a.it.metric)) - familyOrder(metricFamily(b.it.metric))
@@ -363,7 +448,8 @@ function decisionCanvas() {
 }
 
 function selectedIndicator(rows = filteredDecisionIndicators()) {
-  let entry = rows.find(({ it }) => metricFamily(it.metric) === state.selectedFamily);
+  let entry = rows.find(({ it }) => it.key === state.indicatorKey && metricFamily(it.metric) === state.selectedFamily)
+    || rows.find(({ it }) => metricFamily(it.metric) === state.selectedFamily);
   if (!entry) entry = rows[0];
   if (entry && metricFamily(entry.it.metric) !== state.selectedFamily) state.selectedFamily = metricFamily(entry.it.metric);
   return entry || null;
@@ -433,12 +519,13 @@ function indicatorDecisionCard(entry) {
     <div class="px-4 py-3 border-b border-slate-200 flex items-start gap-3">
       <div class="min-w-0 flex-1">
         <div class="font-semibold text-slate-900">${esc(metricDisplayName(it.metric))}指标</div>
-        <div class="mt-2 flex flex-wrap gap-1.5">${dims.slice(0, 3).map(v => `<span class="badge badge-blue">${esc(v)}</span>`).join('') || '<span class="badge badge-gray">未归类</span>'}</div>
+        <div class="mt-1 text-xs leading-5 text-slate-500">${esc(dims.join(' · '))}</div>
       </div>
-      <button onclick="window.__indicators.toggleFavorite('${escAttr(key)}')" title="${favorite ? '取消收藏' : '收藏指标'}" class="p-1.5 rounded ${favorite ? 'text-teal-700 bg-teal-50' : 'text-slate-400 hover:bg-slate-50 hover:text-slate-700'}"><span class="material-symbols-outlined text-[18px]">bookmark</span></button>
+      <button onclick="window.__indicators.toggleFavorite(this.dataset.indicatorKey)" data-indicator-key="${esc(key)}" title="${favorite ? '取消收藏' : '收藏指标'}" class="p-1.5 rounded ${favorite ? 'text-teal-700 bg-teal-50' : 'text-slate-400 hover:bg-slate-50 hover:text-slate-700'}"><span class="material-symbols-outlined text-[18px]">bookmark</span></button>
       <button onclick="window.__indicators.showMouth()" title="查看口径与边界" class="p-1.5 rounded text-slate-400 hover:bg-slate-50 hover:text-slate-700"><span class="material-symbols-outlined text-[18px]">more_vert</span></button>
     </div>
     <div class="p-4">
+      ${indicatorGroupSelector(entry)}
       ${rangeDecisionBand(it)}
       <div class="mt-6 text-center">
         <div class="text-3xl font-semibold tabular-nums text-slate-950">${formatDecisionValue(it)}</div>
@@ -457,11 +544,22 @@ function indicatorDecisionCard(entry) {
       </div>
       <div class="mt-4 grid grid-cols-3 gap-2">
         <button onclick="window.__indicators.drill(${entry.index})" class="h-10 rounded border border-teal-200 bg-white text-sm text-teal-700 hover:bg-teal-50"><span class="material-symbols-outlined align-[-4px] mr-1 text-[18px]">search</span>下钻样本</button>
-        <button onclick="window.__indicators.addEstimate()" class="h-10 rounded brand-bg text-sm text-white"><span class="material-symbols-outlined align-[-4px] mr-1 text-[18px]">add_circle</span>加入估算</button>
+        <button onclick="window.__indicators.addEstimate(${entry.index})" class="h-10 rounded brand-bg text-sm text-white"><span class="material-symbols-outlined align-[-4px] mr-1 text-[18px]">add_circle</span>加入估算</button>
         <button onclick="window.__indicators.showMouth()" class="h-10 rounded border border-slate-300 bg-white text-sm text-teal-700 hover:bg-slate-50"><span class="material-symbols-outlined align-[-4px] mr-1 text-[18px]">article</span>查看口径</button>
       </div>
     </div>
   </section>`;
+}
+
+function indicatorGroupSelector(entry) {
+  const alternatives = filteredDecisionIndicators().filter(({ it }) => metricFamily(it.metric) === state.selectedFamily);
+  if (alternatives.length <= 1) return `<div class="mb-4 text-xs leading-5 text-slate-600">${esc(samplePricingLabel(entry.it))}</div>`;
+  return `<div class="mb-4">
+    <label for="indicatorGroup" class="text-xs font-medium text-slate-500">指标口径</label>
+    <select id="indicatorGroup" name="indicatorGroup" onchange="window.__indicators.selectIndicator(Number(this.value))" class="mt-1 h-9 w-full rounded border border-slate-300 bg-white px-2 text-sm">
+      ${alternatives.map(({ it, index }) => `<option value="${index}" ${index === entry.index ? 'selected' : ''}>${esc(`${it.typeKey} · ${samplePricingLabel(it)}${it.category ? ` · ${it.category}` : ''}（${it.n} 个）`)}</option>`).join('')}
+    </select>
+  </div>`;
 }
 
 function rangeDecisionBand(it) {
@@ -559,7 +657,7 @@ function emptyTrendState(points, it) {
     </div>
     <div class="mt-2 text-sm font-medium text-slate-700">年度样本不足</div>
     <div class="mt-1 text-xs leading-5 text-slate-500">
-      ${latest ? `${esc(latest.year)} 当前值 ${formatIndicatorValue(it?.metric, latest.value)} ${unitForMetric(it?.metric)}` : '当前口径没有可绘制的年度样本'}
+      ${latest ? `${esc(latest.year)} 当前值 ${formatIndicatorValue(it?.metric, latest.value)} ${it?.unit || ''}` : '当前口径没有可绘制的年度样本'}
     </div>
   </div>`;
 }
@@ -569,9 +667,9 @@ function mouthBoundaryCard(entry) {
   return `<section class="card p-4">
     <div class="font-semibold text-slate-900">口径与边界</div>
     <div class="mt-3 space-y-3 text-xs leading-5 text-slate-600">
-      ${mouthItem('指标定义', it ? `${metricDisplayName(it.metric)} / ${unitForMetric(it.metric)}` : '-')}
-      ${mouthItem('计算口径', '含土建、设备、电气、安装等全部费用')}
-      ${mouthItem('适用边界', `${bucketParts(it?.typeKey).slice(0, 3).join(' / ') || '当前筛选口径'}，设计水量 500 ~ 50,000 m³/d`)}
+      ${mouthItem('指标定义', it ? `${metricDisplayName(it.metric)} / ${it.unit}` : '-')}
+      ${mouthItem('计价口径', it ? samplePricingLabel(it) : '—')}
+      ${mouthItem('项目分组', it?.typeKey || '—')}
       ${mouthItem('风险提示', Number(it?.n || 0) < 3 ? '样本过少，可能无法代表真实市场水平。' : '可用于同类项目快速校核。', 'amber')}
     </div>
   </section>`;
@@ -586,56 +684,51 @@ function mouthItem(label, text, tone = 'teal') {
 function benchmarkQueue() {
   const rows = benchmarkQueueRows();
   return `<div>
-    <div class="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
-      <div>
-        <div class="font-semibold text-slate-900">指标对标队列</div>
-        <div class="mt-1 text-xs text-slate-500">将选中的项目组成对标队列，快速评估偏差与合理性。</div>
-      </div>
-      <div class="flex items-center gap-2">
-        <button onclick="window.__indicators.queueAdd()" class="inline-flex h-9 items-center gap-1.5 rounded border border-teal-300 bg-white px-3 text-sm text-teal-700 hover:bg-teal-50"><span class="material-symbols-outlined text-[18px]">add</span>加入当前项目</button>
-        <button onclick="window.__indicators.queueClear()" class="inline-flex h-9 items-center gap-1.5 rounded border border-slate-300 bg-white px-3 text-sm text-slate-700 hover:bg-slate-50"><span class="material-symbols-outlined text-[18px]">delete</span>清空队列</button>
-      </div>
+    <div class="flex flex-wrap items-end gap-3 border-b border-slate-200 px-4 py-3">
+      <h2 class="mr-auto self-center font-semibold text-slate-900">指标对标队列</h2>
+      <label class="text-xs font-medium text-slate-500">对标项目 ${projectSelect()}</label>
+      <button onclick="window.__indicators.queueAdd()" class="h-9 rounded border border-teal-300 bg-white px-3 text-sm text-teal-700">加入队列</button>
+      <button onclick="window.__indicators.queueClear()" class="h-9 rounded border border-slate-300 bg-white px-3 text-sm text-slate-700">清空队列</button>
     </div>
-    <div class="p-3 space-y-2">
-      ${rows.map(queueRow).join('') || `<div class="py-10 text-center text-sm text-slate-400">暂无对标项目</div>`}
+    <div class="space-y-2 p-3">
+      ${rows.map(queueRow).join('') || '<div class="py-10 text-center text-sm text-slate-500">暂无对标项目</div>'}
     </div>
   </div>`;
 }
 
 function benchmarkQueueRows() {
-  return cache.queue.map(benchmark => {
-    const metric = benchmark.metrics.find(item => metricFamily(item.label) === state.selectedFamily) || benchmark.metrics[0];
-    const indicator = metric?.indicator || null;
-    const current = Number(metric?.value || 0);
-    const median = Number(indicator?.median || 0);
-    const dev = median ? Math.round((current - median) / median * 100) : 0;
-    return {
-      project: benchmark.project,
-      metric: metric?.label || '总造价(元)',
-      current,
-      p25: Number(indicator?.p25 || 0),
-      p75: Number(indicator?.p75 || 0),
-      dev,
-      confidence: indicator?.confidence || '样本不足',
-    };
-  });
+  return cache.queue.map(benchmark => ({
+    ...benchmark,
+    metric: benchmark.metrics.find(item => metricFamily(item.label) === state.selectedFamily) || benchmark.metrics[0],
+  }));
 }
 
 function queueRow(row) {
-  const tone = row.dev > 20 ? 'red' : row.dev < -20 ? 'amber' : 'teal';
-  const status = row.dev > 20 ? '偏高' : row.dev < -20 ? '偏低' : '正常';
-  return `<div class="grid grid-cols-1 xl:grid-cols-[minmax(220px,1fr)_180px_120px_160px_110px_140px_72px] gap-3 items-center rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm">
-    <div class="flex items-center gap-2 min-w-0"><span class="h-2 w-2 rounded-full bg-teal-600 shrink-0"></span><span class="font-medium text-slate-800 truncate">${esc(row.project.name || '未命名项目')}</span></div>
-    <div><span class="badge badge-blue">${esc(metricDisplayName(row.metric))}</span></div>
-    <div class="tabular-nums text-slate-800">${row.current ? fmt(row.current) : '-'}</div>
-    <div class="tabular-nums text-slate-600">${fmt(row.p25)} ~ ${fmt(row.p75)}</div>
-    <div class="font-semibold tabular-nums ${tone === 'red' ? 'text-red-600' : tone === 'amber' ? 'text-amber-700' : 'text-teal-700'}">${row.current ? `${row.dev > 0 ? '+' : ''}${row.dev}%` : '-'}</div>
-    <div class="flex items-center gap-2"><span class="badge ${tone === 'red' ? 'badge-red' : tone === 'amber' ? 'badge-yellow' : 'badge-green'}">${status}</span><span class="badge ${confidenceBadgeClass(row.confidence)}">${esc(row.confidence)}</span></div>
-    <div class="flex justify-end gap-1">
-      <button onclick="window.__indicators.selectProject('${escAttr(row.project.id)}')" class="h-8 w-8 rounded border border-slate-200 bg-white text-slate-500 hover:bg-slate-50" title="查看"><span class="material-symbols-outlined text-[17px]">visibility</span></button>
-      <button onclick="window.__indicators.queueRemove('${escAttr(row.project.id)}')" class="h-8 w-8 rounded border border-slate-200 bg-white text-slate-500 hover:bg-slate-50" title="移除"><span class="material-symbols-outlined text-[17px]">delete</span></button>
+  const { metric, project } = row;
+  const { indicator } = metric;
+  return `<div class="grid grid-cols-1 items-center gap-3 rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm xl:grid-cols-[minmax(200px,1fr)_180px_190px_110px_auto]">
+    <div class="min-w-0"><div class="font-medium text-slate-800">${esc(project.name || '未命名项目')}</div><div class="mt-1 text-xs text-slate-500">${esc(samplePricingLabel(row.dims, row.basis.pricingDate))}</div></div>
+    <div class="text-xs"><div class="text-slate-500">${esc(metricDisplayName(metric.label))}</div><div class="mt-1 tabular-nums">${metricValue(metric.value, metric.unit)}</div></div>
+    <div class="text-xs text-slate-500">${indicator ? `P25–P75 ${fmt(indicator.p25)} – ${fmt(indicator.p75)} ${indicator.unit}<div class="mt-1">${indicator.n} 个同口径样本</div>` : esc(metric.issue || row.reviewItems.join('、') || '无同口径样本')}</div>
+    <div>${statusBadge(metric.status)}</div>
+    <div class="flex justify-end gap-2">
+      <button onclick="window.__indicators.showBenchmark(this.dataset.projectId)" data-project-id="${esc(project.id)}" class="h-8 rounded border border-slate-200 bg-white px-2 text-xs text-teal-700">查看依据</button>
+      <button onclick="window.__indicators.queueRemove(this.dataset.projectId)" data-project-id="${esc(project.id)}" class="h-8 rounded border border-slate-200 bg-white px-2 text-xs text-slate-500">移除</button>
     </div>
   </div>`;
+}
+
+function showBenchmarkDetails(benchmark) {
+  if (!benchmark) return;
+  openModal(`${benchmark.project.name || '项目'} · 对标依据`, `<div class="space-y-4">
+    <div class="text-xs text-slate-500">${esc(samplePricingLabel(benchmark.dims, benchmark.basis.pricingDate))}</div>
+    <div class="text-sm text-slate-700">${esc(benchmark.conclusion)}</div>
+    ${benchmark.metrics.map(metric => `<section class="rounded border border-slate-200 p-3">
+      <h3 class="text-sm font-medium">${esc(metric.label)} · ${esc(metric.status.label)}</h3>
+      ${metric.issue ? `<p class="mt-1 text-xs text-amber-800">${esc(metric.issue)}</p>` : ''}
+      ${sampleEvidenceList(metric.indicator?.samples, sample => metricValue(sample.value, metric.unit))}
+    </section>`).join('')}
+  </div>`);
 }
 
 function emptyDecisionCard() {
@@ -710,16 +803,7 @@ function confidenceRingClass(confidence = '') {
 
 function formatDecisionValue(it) {
   if (!it) return '-';
-  return `${formatIndicatorValue(it.metric, it.median)} ${unitForMetric(it.metric)}`;
-}
-
-function unitForMetric(metric = '') {
-  const text = String(metric || '');
-  if (text.includes('单水造价')) return '元/(m³·d)';
-  if (text.includes('单方造价')) return '元/㎡';
-  if (text.includes('占比')) return '%';
-  if (text.includes('造价')) return '元';
-  return '';
+  return `${formatIndicatorValue(it.metric, it.median)}${it.unit === '%' ? '' : ` ${it.unit}`}`;
 }
 
 function decisionWarning(it) {
@@ -730,19 +814,11 @@ function decisionWarning(it) {
 }
 
 function evidenceRows(it) {
-  const ids = it.sampleProjectIds || [];
-  const projects = ids.map(id => cache.projects.find(p => p.id === id)).filter(Boolean);
-  const rows = (projects.length ? projects : cache.archived).slice(0, 3);
-  if (!rows.length) return `<div class="px-3 py-6 text-center text-sm text-slate-400">暂无样本构成</div>`;
-  return rows.map((p, idx) => {
-    const normal = idx < Math.max(1, Number(it.n || 0));
-    return `<div class="grid grid-cols-[minmax(0,1fr)_80px_120px_80px] gap-3 px-3 py-2.5 text-sm items-center">
-      <div class="min-w-0 flex items-center gap-2"><span class="h-2 w-2 rounded-full ${normal ? 'bg-teal-600' : 'bg-amber-500'} shrink-0"></span><span class="truncate">${esc(p.name || '未命名项目')}</span></div>
-      <div class="tabular-nums text-slate-500">${esc(indicatorService.projectDims(p).year || '-')}</div>
-      <div class="text-right tabular-nums text-slate-800">${fmtMoney(p.totalCost || 0)}</div>
-      <div class="text-right ${normal ? 'text-teal-700' : 'text-amber-700'}">${normal ? '正常' : '样本不足'}</div>
-    </div>`;
-  }).join('');
+  return `<div class="px-3">${sampleEvidenceList(it.samples.slice(0, 3), sample => metricValue(sample.value, it.unit))}</div>`;
+}
+
+function metricValue(value, unit) {
+  return Number.isFinite(value) ? `${fmt(value)} ${unit}` : '—';
 }
 
 function showIndicatorMouth() {
@@ -750,8 +826,8 @@ function showIndicatorMouth() {
   const it = entry?.it;
   openModal('指标口径与适用边界', `
     <div class="space-y-3 text-sm leading-6 text-slate-700">
-      ${lineageTile('指标定义', it ? `${metricDisplayName(it.metric)} / ${unitForMetric(it.metric)}` : '-')}
-      ${lineageTile('计算口径', '按当前筛选项目的已收录案例计算 P25 / 中位 / P75，默认排除未收录项目。')}
+      ${lineageTile('指标定义', it ? `${metricDisplayName(it.metric)} / ${it.unit}` : '-')}
+      ${lineageTile('计价口径', it ? samplePricingLabel(it) : '—')}
       ${lineageTile('适用边界', bucketParts(it?.typeKey).join(' / ') || '当前筛选口径')}
       ${lineageTile('风险提示', Number(it?.n || 0) < 3 ? '样本数量不足，仅可作为早期估算或复核提示。' : '可用于同类项目快速校核，正式报价前仍需结合清单复核。')}
     </div>
@@ -763,7 +839,7 @@ function escAttr(value) {
 }
 
 function indicatorFavoriteKey(indicator = {}) {
-  return [indicator.typeKey, indicator.level, indicator.metric].join('::');
+  return indicator.key || [indicator.typeKey, indicator.level, indicator.metric].join('::');
 }
 
 function readFavorites() {
@@ -1067,7 +1143,7 @@ function overview() {
 
 function projectSelect() {
   return `<select onchange="window.__indicators.selectProject(this.value)" class="h-9 rounded border border-slate-300 bg-white px-2 text-sm">
-    ${cache.projects.map(p => `<option value="${p.id}" ${state.benchmarkProjectId === p.id ? 'selected' : ''}>${esc(p.name)}${p.status === 'archived' ? '（已收录）' : ''}</option>`).join('')}
+    ${cache.projects.map(p => `<option value="${esc(p.id)}" ${state.benchmarkProjectId === p.id ? 'selected' : ''}>${esc(p.name)}${p.status === 'archived' ? '（已收录）' : ''}</option>`).join('')}
   </select>`;
 }
 
@@ -1181,14 +1257,13 @@ function deviationBar(d) {
 }
 
 function estimateView() {
-  const est = cache.estimate || {};
-  return `<div class="grid grid-cols-12 gap-4">
-    <div class="col-span-4 card p-4">
+  return `<div class="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(260px,1fr)_2fr]">
+    <div class="card p-4">
       <div class="font-semibold">快速估算输入</div>
       <div class="mt-1 text-xs text-slate-500">沿用顶部筛选条件作为估算口径。</div>
       <div class="mt-4 space-y-3">
         <label class="block text-xs font-medium text-slate-500">一句话描述项目
-          <textarea id="estimatePrompt" rows="3" class="mt-1 w-full rounded border border-slate-300 px-2 py-2 text-sm" placeholder="例如：新建 5 万吨/日 AAO 污水厂，占地 4 公顷"></textarea>
+          <textarea id="estimatePrompt" rows="3" class="mt-1 w-full rounded border border-slate-300 px-2 py-2 text-sm" placeholder="例如新建 5 万吨/日 AAO 污水厂，建筑面积 4000 ㎡"></textarea>
         </label>
         <button onclick="window.__indicators.parseEstimate()" class="h-9 w-full rounded border border-teal-300 bg-teal-50 text-sm text-teal-700 inline-flex items-center justify-center gap-1">
           <span class="material-symbols-outlined text-[16px]">auto_awesome</span>AI 提取估算参数
@@ -1201,17 +1276,16 @@ function estimateView() {
         </label>
       </div>
     </div>
-    <div class="col-span-8 grid grid-cols-2 gap-4">
-      ${estimateCard('按单方造价估算', est.byArea, est.areaInd)}
-      ${estimateCard('按单水造价估算', est.byWater, est.waterInd)}
-      <div class="col-span-2 card p-4">
+    <div class="space-y-4">
+      <div id="estimateResults" class="grid grid-cols-1 gap-4 2xl:grid-cols-2">${estimateResults()}</div>
+      <div class="card p-4">
         <div class="flex items-center justify-between gap-3">
           <div class="font-semibold">估算说明</div>
           <button onclick="window.__indicators.explainEstimate()" class="px-2.5 py-1.5 text-xs rounded border border-teal-300 bg-teal-50 text-teal-700 inline-flex items-center gap-1">
             <span class="material-symbols-outlined text-[15px]">auto_awesome</span>AI 解读指标
           </button>
         </div>
-        <p class="mt-2 text-sm leading-6 text-slate-600">估算区间使用同类历史样本的 P25 / 中位数 / P75 生成。样本数不足或顶部筛选过窄时，请放宽筛选后再用于报价决策。</p>
+        <p class="mt-2 text-sm leading-6 text-slate-600">各组按币种、地区、计价年份、阶段、含税状态和费用范围计算，区间使用历史样本的 P25 和 P75。</p>
       </div>
     </div>
   </div>`;
@@ -1228,18 +1302,36 @@ function showAiIndicatorExplain() {
   `, `<button onclick="window.__modalClose ? window.__modalClose() : document.getElementById('modal').classList.add('hidden')" class="px-3 py-1.5 text-sm brand-bg text-white rounded">知道了</button>`);
 }
 
-function estimateCard(title, data, indicator) {
-  return `<div class="card p-4">
-    <div class="flex items-center justify-between">
-      <div class="font-semibold">${title}</div>
-      ${indicator ? confidenceBadge(indicator) : '<span class="badge badge-gray">无样本</span>'}
+function estimateResults() {
+  const { byArea, byWater } = cache.estimate;
+  return estimateSection('按单方造价估算', byArea, state.estimate.area, '建筑面积')
+    + estimateSection('按单水造价估算', byWater, state.estimate.dailyCapacity, '日处理量');
+}
+
+function estimateSection(title, results, scale, scaleLabel) {
+  const content = results.length
+    ? results.map(estimateCard).join('')
+    : `<p class="rounded-lg border border-slate-200 bg-white p-4 text-sm text-slate-500">${Number(scale) > 0 ? '当前条件下没有已核对同范围的历史样本。' : `请输入${scaleLabel}。`}</p>`;
+  return `<section class="space-y-2"><h2 class="font-semibold text-slate-900">${title}</h2>${content}</section>`;
+}
+
+function estimateCard(data) {
+  const { indicator, currency } = data;
+  const bounds = [['P25', data.low], ['中位数', data.mid], ['P75', data.high]];
+  return `<article class="card p-4">
+    <div class="flex flex-wrap items-start justify-between gap-2">
+      <div class="text-sm font-medium text-slate-800">${esc(indicator.typeKey)}</div>
+      ${confidenceBadge(indicator)}
     </div>
-    ${data ? `<div class="mt-4 grid grid-cols-3 gap-2 text-center">
-      <div class="rounded border border-slate-200 bg-slate-50 p-3"><div class="text-xs text-slate-500">保守低值</div><div class="mt-1 font-semibold tabular-nums">${fmtMoney(data.low)}</div></div>
-      <div class="rounded border border-teal-200 bg-teal-50 p-3"><div class="text-xs text-teal-700">推荐中值</div><div class="mt-1 font-semibold tabular-nums text-teal-700">${fmtMoney(data.mid)}</div></div>
-      <div class="rounded border border-slate-200 bg-slate-50 p-3"><div class="text-xs text-slate-500">高值边界</div><div class="mt-1 font-semibold tabular-nums">${fmtMoney(data.high)}</div></div>
-    </div><div class="mt-3 text-xs text-slate-500">参考样本 ${data.n} 个</div>` : `<div class="py-10 text-center text-slate-400">请输入面积/日处理量，并确认当前筛选下有可用指标。</div>`}
-  </div>`;
+    <div class="mt-1 text-xs leading-5 text-slate-600">${esc(samplePricingLabel(indicator))}</div>
+    <dl class="mt-3 grid grid-cols-3 gap-2">
+      ${bounds.map(([label, amount]) => `<div class="min-w-0 rounded bg-slate-50 px-2 py-2"><dt class="text-xs text-slate-500">${label}</dt><dd class="mt-1 break-words text-sm font-semibold tabular-nums">${caseMoney(amount, currency)}</dd></div>`).join('')}
+    </dl>
+    <details class="mt-3 border-t border-slate-100 pt-2">
+      <summary class="cursor-pointer text-xs font-medium text-teal-700">查看入选项目（${data.n} 个）</summary>
+      ${sampleEvidenceList(indicator.samples, sample => metricValue(sample.value, indicator.unit))}
+    </details>
+  </article>`;
 }
 
 function samplesView() {
@@ -1452,7 +1544,7 @@ async function drawCharts(workspace = document.getElementById('workspace')) {
         legend: { display: false },
         tooltip: {
           backgroundColor: '#0f172a',
-          callbacks: { label: ctx => `${formatIndicatorValue(entry?.it?.metric, ctx.raw || 0)} ${unitForMetric(entry?.it?.metric)}` },
+          callbacks: { label: ctx => `${formatIndicatorValue(entry?.it?.metric, ctx.raw || 0)} ${entry?.it?.unit || ''}` },
         },
       },
       scales: {
@@ -1465,36 +1557,11 @@ async function drawCharts(workspace = document.getElementById('workspace')) {
 
 function indicatorTrendPoints(it) {
   if (!it) return [];
-  const sampleProjects = cache.projects.filter(p => (it.sampleProjectIds || []).includes(p.id));
-  const projects = sampleProjects.length ? sampleProjects : cache.archived;
-  const byYear = {};
-  projects.forEach(p => {
-    const year = indicatorService.projectDims(p).year;
-    const value = projectMetricValue(p, it);
-    if (!year || year === '未填写' || !Number.isFinite(value)) return;
-    (byYear[year] = byYear[year] || []).push(value);
-  });
-  return Object.keys(byYear).sort().map(year => {
-    const arr = byYear[year].slice().sort((a, b) => a - b);
-    return { year, value: arr[Math.floor((arr.length - 1) / 2)] || 0, count: arr.length };
-  });
-}
-
-function projectMetricValue(project, it) {
-  const metric = String(it?.metric || '');
-  const total = Number(project.totalCost || 0);
-  if (metric.includes('单水造价')) {
-    const capacity = Number(project.dailyCapacity || 0);
-    return capacity ? total / (capacity * 10000) : NaN;
-  }
-  if (metric.includes('单方造价')) {
-    const area = Number(project.area || project.buildingArea || 0);
-    return area ? total / area : NaN;
-  }
-  if (metric.includes('总造价') && it.level === 'project') return total;
-  const fallbackIndex = (it.sampleProjectIds || []).indexOf(project.id);
-  const fallback = Array.isArray(it.values) ? Number(it.values[fallbackIndex]) : NaN;
-  return Number.isFinite(fallback) ? fallback : NaN;
+  const fields = ['metricKey', 'category', 'typeKey', 'currency', 'region', 'stage', 'taxStatus', 'costScope'];
+  return cache.indicators
+    .filter(item => fields.every(field => item[field] === it[field]))
+    .sort((a, b) => a.year.localeCompare(b.year))
+    .map(item => ({ year: item.year, value: item.median, count: item.n }));
 }
 
 function compactChartNumber(value) {
@@ -1505,18 +1572,16 @@ function compactChartNumber(value) {
 
 async function drill(it) {
   if (!it) return;
-  const samples = cache.projects.filter(p => (it.sampleProjectIds || []).includes(p.id));
   const values = (it.values || []).slice().sort((a, b) => a - b);
   openModal(`下钻：${it.metric}`, `
     <div class="space-y-4 text-sm">
       <div class="rounded border border-slate-200 bg-slate-50 p-3 text-slate-600">
+        ${esc(samplePricingLabel(it))}<br>
         数据来源：${it.n} 个有效样本，${it.outlierCount || 0} 个异常样本；可信度为 ${esc(it.confidence)}，离散度 ${fmt((it.dispersion || 0) * 100)}%。
       </div>
       <div>
         <div class="mb-2 font-medium">样本项目</div>
-        <ul class="space-y-1">
-          ${samples.map(p => `<li class="flex justify-between rounded border border-slate-100 px-3 py-2"><span>${esc(p.name)}</span><span class="tabular-nums text-slate-500">${fmtMoney(p.totalCost || 0)}</span></li>`).join('') || '<li class="text-slate-400">无</li>'}
-        </ul>
+        ${sampleEvidenceList(it.samples, sample => metricValue(sample.value, it.unit))}
       </div>
       <div>
         <div class="mb-2 font-medium">分布直方图</div>

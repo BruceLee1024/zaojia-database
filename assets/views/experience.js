@@ -3,7 +3,8 @@ import { projectRepo, boqRepo, versionRepo, experienceSessionRepo } from '../dat
 import { lineMissingPrice } from '../utils/quotaPricing.js?v=6.15';
 import { experienceService } from '../services/experienceService.js?v=6.15';
 import { indicatorService } from '../services/indicatorService.js?v=6.15';
-import { esc, fmt, openModal, closeModal, toast, scopedDom } from '../utils/dom.js?v=6.15';
+import { esc, fmt, fmtMoney, openModal, closeModal, toast, scopedDom } from '../utils/dom.js?v=6.15';
+import { caseMoney, sampleEvidenceList, samplePricingLabel } from './indicatorEvidence.js?v=6.15';
 
 const noteFilters = { keyword: '', status: '', projectType: '', processType: '', costCategory: '', expired: '' };
 const experienceState = {
@@ -332,7 +333,8 @@ function renderCostReference(project, benchmark) {
   const water = benchmark?.metrics?.find(metric => metric.key === 'waterCost');
   const status = total?.status?.label || '样本不足';
   const statusTone = status === '合理区间' ? 'text-emerald-700' : status === '偏高' ? 'text-rose-700' : status === '偏低' ? 'text-blue-700' : 'text-amber-700';
-  return `<details class="border-b border-slate-200"><summary class="cursor-pointer list-none px-4 py-3 font-semibold text-slate-800">造价参考 <span class="float-right text-xs font-normal ${statusTone}">${esc(status)}</span></summary><div class="px-3 pb-3 space-y-3"><div class="grid grid-cols-2 gap-2">${summaryMetric('同类案例', benchmark?.sampleCount ? `${fmt(benchmark.sampleCount)} 个` : '样本不足')}${summaryMetric('可信度', benchmark?.confidence || '暂无资料')}${summaryMetric('单方造价', area?.value ? fmt(area.value) : '暂无资料')}${summaryMetric('单水造价', water?.value ? fmt(water.value) : '暂无资料')}</div><div class="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs leading-5 text-slate-600">${esc(benchmark?.conclusion || '当前可用案例不足，仅供参考，建议先补充或收录更多项目。')}</div><button type="button" data-benchmark-detail class="w-full rounded border border-teal-300 bg-white px-3 py-2 text-xs text-teal-700 hover:bg-teal-50">查看参考依据</button></div></details>`;
+  const metricText = metric => metric?.status.label === '待核对' ? '待核对' : metric?.value != null ? `${fmt(metric.value)} ${esc(metric.unit)}` : '暂无资料';
+  return `<details class="border-b border-slate-200"><summary class="cursor-pointer list-none px-4 py-3 font-semibold text-slate-800">造价参考 <span class="float-right text-xs font-normal ${statusTone}">${esc(status)}</span></summary><div class="px-3 pb-3 space-y-3"><div class="grid grid-cols-2 gap-2">${summaryMetric('同口径案例', `${benchmark?.sampleCount || 0} 个`)}${summaryMetric('可信度', benchmark?.confidence || '暂无资料')}${summaryMetric('单方造价', metricText(area))}${summaryMetric('单水造价', metricText(water))}</div><div class="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs leading-5 text-slate-600">${esc(benchmark?.conclusion || '当前没有可用造价参考。')}</div><button type="button" data-benchmark-detail class="w-full rounded border border-teal-300 bg-white px-3 py-2 text-xs text-teal-700 hover:bg-teal-50">查看参考依据</button></div></details>`;
 }
 
 function summaryMetric(label, value) {
@@ -380,7 +382,14 @@ function caseDetailPanel(row, cards, canCite) {
 function benchmarkDetailPanel(benchmark) {
   if (!benchmark) return '<div class="p-4 text-sm text-slate-500">当前没有可用的造价参考数据。</div>';
   const total = benchmark.metrics?.find(metric => metric.key === 'totalCost');
-  return `<div class="space-y-4 text-sm"><div class="grid grid-cols-2 gap-2">${summaryMetric('同类案例', benchmark.sampleCount ? `${fmt(benchmark.sampleCount)} 个` : '样本不足')}${summaryMetric('可信度', benchmark.confidence || '暂无资料')}${summaryMetric('参考指标', total?.label || '总造价')}${summaryMetric('当前值', total?.value ? fmt(total.value) : '暂无资料')}</div><div class="rounded border border-slate-200 bg-slate-50 p-3 text-xs leading-5 text-slate-600">${esc(benchmark.conclusion || '当前可用案例不足，仅供参考。')}</div>${benchmark.deviations?.length ? `<div><div class="font-medium text-slate-800">成本构成偏差</div><div class="mt-2 space-y-2">${benchmark.deviations.slice(0, 5).map(item => `<div class="flex justify-between gap-3 rounded border border-slate-200 bg-white px-3 py-2 text-xs"><span>${esc(item.category)}</span><span class="tabular-nums ${item.delta >= 0 ? 'text-rose-700' : 'text-teal-700'}">${item.delta >= 0 ? '+' : ''}${fmt(item.delta)}</span></div>`).join('')}</div></div>` : ''}</div>`;
+  const currency = benchmark.basis.currency;
+  return `<div class="space-y-4 text-sm">
+    <div class="text-xs text-slate-500">${esc(samplePricingLabel(benchmark.dims, benchmark.basis.pricingDate))}</div>
+    <div class="grid grid-cols-2 gap-2">${summaryMetric('同口径案例', `${benchmark.sampleCount} 个`)}${summaryMetric('当前总造价', caseMoney(total?.value, currency))}</div>
+    <p class="text-slate-600">${esc(benchmark.conclusion)}</p>
+    ${benchmark.metrics.map(metric => `<section><h3 class="font-medium">${esc(metric.label)}</h3>${sampleEvidenceList(metric.indicator?.samples, sample => `${fmt(sample.value)} ${metric.unit}`)}</section>`).join('')}
+    ${benchmark.deviations.length ? `<section><h3 class="font-medium">成本构成偏差</h3><ul class="mt-2 space-y-2">${benchmark.deviations.slice(0, 5).map(item => `<li class="flex justify-between gap-3 rounded border border-slate-200 bg-white px-3 py-2 text-xs"><span>${esc(item.category)}</span><span class="tabular-nums ${item.delta >= 0 ? 'text-rose-700' : 'text-teal-700'}">${item.delta >= 0 ? '+' : ''}${fmtMoney(item.delta, currency)} ${currency}</span></li>`).join('')}</ul></section>` : ''}
+  </div>`;
 }
 
 function bindReviewWorkspace(sessions, cards, projectRows, currentProject, benchmark, document) {

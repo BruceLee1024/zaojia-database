@@ -1,6 +1,8 @@
 import { boqRepo, projectRepo } from '../data/repository.js?v=6.15';
 import { calculateAmount, roundMoney } from '../utils/costing.js?v=6.15';
 import { assertProjectEditableById } from './projectLockService.js?v=6.15';
+import { transactRecords } from '../data/importRepository.js?v=6.15';
+import { isLinkedPriceSource, validateCurrentCostReference } from './costSourceReferenceService.js?v=6.15&build=20260814f';
 
 export const COST_SOURCE_OPTIONS = Object.freeze([
   { value: 'manual', label: '手工测算' },
@@ -130,28 +132,34 @@ export const costEstimationService = {
   },
 
   async updateLine(lineId, patch = {}) {
-    const line = await boqRepo.findById?.(lineId) || (await boqRepo.all()).find(item => item.id === lineId);
-    if (!line) throw new Error('清单项不存在');
-    await assertProjectEditableById(line.projectId);
-    const updated = { ...line };
-    if ('costUnitPrice' in patch) {
-      updated.costUnitPrice = normalizeOptionalCostPrice(patch.costUnitPrice);
-      updated.costAmount = calculateCostAmount(updated);
-    }
-    if ('costSource' in patch) {
-      const source = String(patch.costSource || '').trim();
-      if (source && !COST_SOURCE_OPTIONS.some(option => option.value === source)) throw new Error('成本来源无效');
-      updated.costSource = source;
-    }
-    if ('costSourceRef' in patch) {
-      updated.costSourceRef = normalizeCostSourceReference(patch.costSourceRef, updated.costSource);
-    }
-    if ('costNote' in patch) updated.costNote = String(patch.costNote || '').trim();
-    if ('costIncluded' in patch) updated.costIncluded = patch.costIncluded !== false;
-    if ('costReviewStatus' in patch) updated.costReviewStatus = String(patch.costReviewStatus || '').trim();
-    updated.costUpdatedAt = new Date().toISOString();
-    await boqRepo.update(lineId, updated);
-    return updated;
+    return transactRecords(async repos => {
+      const line = await repos.boqRepo.findById(lineId);
+      if (!line) throw new Error('清单项不存在');
+      const project = await assertProjectEditableById(line.projectId, repos.projectRepo);
+      const updated = { ...line };
+      if ('costSource' in patch) {
+        const source = String(patch.costSource || '').trim();
+        if (source && !COST_SOURCE_OPTIONS.some(option => option.value === source)) throw new Error('成本来源无效');
+        updated.costSource = source;
+      }
+      if ('costUnitPrice' in patch) {
+        updated.costUnitPrice = normalizeOptionalCostPrice(patch.costUnitPrice);
+        updated.costAmount = calculateCostAmount(updated);
+      }
+      if ('costSourceRef' in patch) {
+        let reference = patch.costSourceRef;
+        if (reference && 'costUnitPrice' in patch && updated.costUnitPrice != null) {
+          reference = await applicableCostReference(line, project, updated.costSource, reference, updated.costUnitPrice, repos);
+        }
+        updated.costSourceRef = normalizeCostSourceReference(reference, updated.costSource);
+      }
+      if ('costNote' in patch) updated.costNote = String(patch.costNote || '').trim();
+      if ('costIncluded' in patch) updated.costIncluded = patch.costIncluded !== false;
+      if ('costReviewStatus' in patch) updated.costReviewStatus = String(patch.costReviewStatus || '').trim();
+      updated.costUpdatedAt = new Date().toISOString();
+      await repos.boqRepo.update(lineId, updated);
+      return updated;
+    });
   },
 
   async updateSettings(projectId, patch = {}) {
@@ -190,34 +198,45 @@ export const costEstimationService = {
   },
 
   async applyAiSuggestions(projectId, suggestions = []) {
-    await assertProjectEditableById(projectId);
-    const suggestionMap = new Map(suggestions.map(item => [item.lineId, item]));
-    const all = await boqRepo.all();
-    let updatedCount = 0;
-    const now = new Date().toISOString();
-    const next = all.map(line => {
-      const suggestion = suggestionMap.get(line.id);
-      if (!suggestion || line.projectId !== projectId || line.costIncluded === false) return line;
-      const costUnitPrice = normalizeOptionalCostPrice(suggestion.suggestedPrice);
-      const costSource = String(suggestion.costSource || '').trim();
-      if (!COST_SOURCE_OPTIONS.some(option => option.value === costSource)) throw new Error('AI 建议的成本来源无效');
-      const costSourceRef = normalizeCostSourceReference(suggestion.costSourceRef, costSource);
-      updatedCount += 1;
-      return {
-        ...line,
-        costUnitPrice,
-        costAmount: roundMoney(calculateAmount(line.qty, costUnitPrice, line.factor)),
-        costSource,
-        costSourceRef,
-        costReviewStatus: 'pending',
-        costNote: mergeAiSuggestionNote(line.costNote, suggestion),
-        costUpdatedAt: now,
-      };
+    return transactRecords(async repos => {
+      const project = await assertProjectEditableById(projectId, repos.projectRepo);
+      const suggestionMap = new Map(suggestions.map(item => [item.lineId, item]));
+      const all = await repos.boqRepo.all();
+      const now = new Date().toISOString();
+      const next = [];
+      let updatedCount = 0;
+      for (const line of all) {
+        const suggestion = suggestionMap.get(line.id);
+        if (!suggestion || line.projectId !== projectId || line.costIncluded === false || hasCostPrice(line)) {
+          next.push(line);
+          continue;
+        }
+        const costUnitPrice = normalizeOptionalCostPrice(suggestion.suggestedPrice);
+        const costSource = String(suggestion.costSource || '').trim();
+        if (!COST_SOURCE_OPTIONS.some(option => option.value === costSource)) throw new Error('AI 建议的成本来源无效');
+        const reference = await applicableCostReference(line, project, costSource, suggestion.costSourceRef, costUnitPrice, repos);
+        const costSourceRef = normalizeCostSourceReference(reference, costSource);
+        next.push({
+          ...line, costUnitPrice, costAmount: roundMoney(calculateAmount(line.qty, costUnitPrice, line.factor)),
+          costSource, costSourceRef, costReviewStatus: 'pending',
+          costNote: mergeAiSuggestionNote(line.costNote, suggestion), costUpdatedAt: now,
+        });
+        updatedCount += 1;
+      }
+      if (updatedCount) await repos.boqRepo.replaceAll(next);
+      return updatedCount;
     });
-    await boqRepo.replaceAll(next);
-    return updatedCount;
   },
 };
+
+async function applicableCostReference(line, project, source, reference, price, repos) {
+  if (source === 'experience') throw new Error('经验指标仅可引用');
+  if (reference?.type && reference.type !== source) throw new Error('成本来源与引用类型不一致');
+  if (!isLinkedPriceSource(source)) return reference;
+  const current = await validateCurrentCostReference(line, project, source, reference, repos);
+  if (price !== roundMoney(current.unitPrice)) throw new Error('带入单价与来源单价不一致');
+  return current;
+}
 
 function mergeAiSuggestionNote(note, suggestion) {
   const current = String(note || '').replace(/(?:^|\n)AI建议：[^\n]*/g, '').trim();
@@ -251,6 +270,13 @@ export function normalizeCostSourceReference(reference, source = '') {
     baseUnitPrice: reference.baseUnitPrice === null || reference.baseUnitPrice === undefined ? null : normalizeOptionalCostPrice(reference.baseUnitPrice),
     rate: reference.rate === null || reference.rate === undefined ? null : normalizeRate(reference.rate, 0),
     priceBasis: String(reference.priceBasis || '').trim(),
+    currency: String(reference.currency || '').trim(),
+    region: reference.region ? { ...reference.region } : null,
+    taxIncluded: typeof reference.taxIncluded === 'boolean' ? reference.taxIncluded : null,
+    scopeProjectId: String(reference.scopeProjectId || ''),
+    validFrom: String(reference.validFrom || ''),
+    validTo: String(reference.validTo || ''),
+    mode: reference.mode === 'apply' || reference.mode === 'cite' ? reference.mode : '',
     breakdown: reference.breakdown && typeof reference.breakdown === 'object'
       ? Object.fromEntries(Object.entries(reference.breakdown).map(([key, value]) => [String(key), Number(value) || 0]))
       : null,

@@ -7,6 +7,7 @@ import { versionService } from '../services/versionService.js?v=6.15';
 import { indicatorService } from '../services/indicatorService.js?v=6.15';
 import { experienceService } from '../services/experienceService.js?v=6.15';
 import { hasMissingPrice } from '../utils/costing.js?v=6.15';
+import { explainIndicators, parseEstimatePrompt } from '../services/aiAssistService.js?v=6.15';
 
 export async function tryLocalCommand(text) {
   const t = text.trim();
@@ -222,41 +223,39 @@ async function cmdQuoteAudit(text) {
 async function cmdBenchmark(projName) {
   const proj = await findProject(projName);
   if (!proj) return { handled: true, msg: '还没有项目可对标。' };
-  await indicatorService.recompute();
   const bm = await indicatorService.benchmarkProject(proj.id);
   if (!bm) return { handled: true, msg: '项目对标失败，请确认项目存在。' };
   const metricLines = bm.metrics.map(m => {
-    const sample = m.indicator ? `同类中位 ${fmt(m.indicator.median)}，样本 ${m.indicator.n}，${m.indicator.confidence}` : '暂无同类样本';
+    const sample = m.indicator
+      ? `同类中位 ${fmt(m.indicator.median)} ${m.unit}，入选项目 ${m.indicator.samples.map(item => item.projectName).join('、')}`
+      : m.issue || '暂无同口径样本';
     return `• ${m.label}：${fmt(m.value)}（${m.status.label}；${sample}）`;
   }).join('\n');
-  const devLines = bm.deviations.slice(0, 5).map(d => `• ${d.category}：本项目 ${fmtMoney(d.amount)}，同类中位 ${fmtMoney(d.median)}，偏差 ${d.delta >= 0 ? '+' : ''}${fmtMoney(d.delta)}`).join('\n');
+  const currency = bm.basis.currency;
+  const devLines = bm.deviations.slice(0, 5).map(d => `• ${d.category}：本项目 ${fmtMoney(d.amount, currency)}，同类中位 ${fmtMoney(d.median, currency)}，偏差 ${d.delta >= 0 ? '+' : ''}${fmtMoney(d.delta, currency)} ${currency}`).join('\n');
+  const scope = [currency, bm.dims.region, bm.basis.pricingDate || bm.dims.year, bm.dims.stage, bm.dims.taxStatus, bm.dims.costScope].filter(Boolean).join(' · ');
   return {
     handled: true,
-    msg: `「${proj.name}」项目对标\n\n${metricLines}\n\n偏差来源：\n${devLines || '暂无可对比分项。'}\n\n结论：${bm.conclusion}`,
+    msg: `「${proj.name}」项目对标\n${scope}\n\n${metricLines}\n\n偏差来源：\n${devLines || '暂无可对比分项。'}\n\n结论：${bm.conclusion}`,
     actions: [
-      { label: '打开指标分析', onClick: () => { window.__app.go('indicators'); window.__app.closeAI(); } },
+      { label: '打开指标分析', onClick: () => { window.__app.go('indicators', { tab: 'indicators', benchmarkProjectId: proj.id }); window.__app.closeAI(); } },
       { label: '打开项目清单', onClick: () => { window.__app.go('boq', { projectId: proj.id }); window.__app.closeAI(); } },
     ],
   };
 }
 
 async function cmdEstimate(text) {
-  await indicatorService.recompute();
-  const nums = [...text.matchAll(/\d+(?:\.\d+)?/g)].map(m => Number(m[0]));
-  const dailyCapacity = nums[0] || 0;
-  const area = nums[1] || 0;
-  const type = ['水厂', '泵站', '管网', '变电站', '水池', '车间'].find(k => text.includes(k)) || '';
-  const process = ['AAO', 'A2O', 'MBR', 'SBR', '预处理', '供配电'].find(k => text.toUpperCase().includes(k.toUpperCase())) || '';
-  const est = await indicatorService.estimate({ type, process }, { area, dailyCapacity });
-  const lines = [];
-  if (est.byWater) lines.push(`按单水造价：${fmtMoney(est.byWater.low)} ~ ${fmtMoney(est.byWater.high)}，推荐中值 ${fmtMoney(est.byWater.mid)}（样本 ${est.byWater.n}）`);
-  if (est.byArea) lines.push(`按单方造价：${fmtMoney(est.byArea.low)} ~ ${fmtMoney(est.byArea.high)}，推荐中值 ${fmtMoney(est.byArea.mid)}（样本 ${est.byArea.n}）`);
+  const parsed = Object.fromEntries(parseEstimatePrompt(text).suggestions.map(item => [item.field, item.suggestedValue]));
+  const { area, dailyCapacity } = parsed;
+  const type = parsed.type || ['变电站', '水池', '车间'].find(value => text.includes(value));
+  const process = parsed.process || ['预处理', '供配电'].find(value => text.includes(value));
+  const estimate = await indicatorService.estimate({ type, process }, { area, dailyCapacity });
   return {
     handled: true,
-    msg: lines.length
-      ? `快速估算结果\n\n口径：${type || '全部类型'} / ${process || '全部工艺'}\n输入：日处理量 ${dailyCapacity || '-'} 万m³/d，面积 ${area || '-'} ㎡\n\n${lines.join('\n')}\n\n说明：区间使用历史指标 P25~P75，样本少时仅作参考。`
-      : '当前筛选口径下没有足够指标样本，或缺少面积/日处理量。可以先归档更多项目，或在指标分析页放宽筛选条件。',
-    actions: [{ label: '打开指标分析', onClick: () => { window.__app.go('indicators'); window.__app.closeAI(); } }],
+    msg: estimate.byArea.length || estimate.byWater.length
+      ? `快速估算\n\n输入：日处理量 ${dailyCapacity || '-'} 万m³/d，面积 ${area || '-'} ㎡\n\n${explainIndicators({ estimate }).summary}\n\n区间使用历史指标 P25–P75，样本少时仅作参考。`
+      : '当前口径缺少已核对同范围的样本，或缺少带单位的建筑面积、日处理量。',
+    actions: [{ label: '打开快速估算', onClick: () => { window.__app.go('indicators', { tab: 'estimate', filters: { type, process }, estimate: { area, dailyCapacity } }); window.__app.closeAI(); } }],
   };
 }
 

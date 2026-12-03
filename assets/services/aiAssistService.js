@@ -1,7 +1,8 @@
 // AI 辅助建议服务：本地规则优先，远端模型作为增强
 import { getAIConfig } from './aiService.js?v=6.15';
 import { testConnection as remoteTestConnection } from '../ai/remoteLLM.js?v=6.15';
-import { quotaRepo, projectRepo, boqRepo, versionRepo, indicatorRepo, experienceCardRepo } from '../data/repository.js?v=6.15';
+import { quotaRepo, projectRepo, boqRepo, versionRepo, experienceCardRepo } from '../data/repository.js?v=6.15';
+import { indicatorService } from './indicatorService.js?v=6.15';
 import { boqService } from './boqService.js?v=6.15';
 import { versionService } from './versionService.js?v=6.15';
 import { searchAll } from './globalSearchService.js?v=6.15';
@@ -239,11 +240,11 @@ export async function suggestVersionSummary(projectId) {
 }
 
 export async function reviewQuote(projectId) {
-  const [project, lines, versions, indicators] = await Promise.all([
+  const [project, lines, versions, benchmark] = await Promise.all([
     projectRepo.findById(projectId),
     boqRepo.byProject(projectId),
     versionRepo.byProject(projectId),
-    indicatorRepo.all(),
+    indicatorService.benchmarkProject(projectId),
   ]);
   const missing = lines.filter(lineMissingPrice);
   const zeroQty = lines.filter(line => !(Number(line.qty) > 0));
@@ -263,7 +264,7 @@ export async function reviewQuote(projectId) {
     confidence: lines.length ? 'high' : 'low',
     summary: `${project?.name || '当前项目'}审查完成：健康分 ${score}，${issues.length ? `发现 ${issues.length} 类风险` : '暂未发现明显风险'}。`,
     suggestions: issues,
-    warnings: indicators.length < 3 ? ['指标样本不足，偏离判断仅作提示。'] : [],
+    warnings: (benchmark?.sampleCount || 0) < 3 ? ['同口径指标样本不足，偏离判断仅作提示。'] : [],
     meta: { score, level: score >= 85 ? '可报审' : score >= 65 ? '需复核' : '高风险', totalCost: total, lineCount: lines.length, versionCount: versions.length },
   });
 }
@@ -311,11 +312,17 @@ export function parseEstimatePrompt(text = '') {
 
 export function explainIndicators(context = {}) {
   const est = context.estimate || {};
-  const parts = [];
-  if (est.byArea) parts.push(`按单方造价估算中值 ${formatMoney(est.byArea.mid)}，参考样本 ${est.byArea.n || 0} 个。`);
-  if (est.byWater) parts.push(`按单水造价估算中值 ${formatMoney(est.byWater.mid)}，参考样本 ${est.byWater.n || 0} 个。`);
+  const groups = [
+    ...(est.byArea || []).map(estimate => ({ method: '单方造价', ...estimate })),
+    ...(est.byWater || []).map(estimate => ({ method: '单水造价', ...estimate })),
+  ];
+  const parts = groups.map(({ method, indicator, low, mid, high, currency }) => {
+    const scope = [indicator.typeKey, indicator.region, indicator.year, indicator.stage, indicator.taxStatus, indicator.costScope].join(' · ');
+    const interval = `${formatCurrency(low, currency)} – ${formatCurrency(high, currency)} ${currency}`;
+    return `${method} · ${scope}\n估算区间 ${interval}，中位数 ${formatCurrency(mid, currency)} ${currency}。入选项目 ${indicator.samples.map(sample => sample.projectName).join('、')}。`;
+  });
   if (!parts.length) parts.push('当前筛选下样本不足，不能形成强结论。');
-  const lowSample = [est.byArea, est.byWater].some(v => v && Number(v.n || 0) < 3);
+  const lowSample = !groups.length || groups.some(group => group.n < 3);
   return wrap({ source: 'local', confidence: lowSample ? 'low' : 'medium', summary: parts.join('\n'), suggestions: [{ title: '指标解读', text: parts.join('\n'), confidence: lowSample ? 'low' : 'medium', reason: lowSample ? '样本数不足' : '基于当前筛选指标区间' }], warnings: lowSample ? ['样本不足，请放宽筛选或补充归档样本。'] : [] });
 }
 

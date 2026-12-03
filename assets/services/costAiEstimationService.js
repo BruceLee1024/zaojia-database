@@ -27,9 +27,10 @@ export function generateCostSuggestions(lines = [], context = {}) {
 }
 
 export function suggestLineCost(line = {}, context = {}) {
-  const quotas = rankQuotaReferences(line, context.quotas || []).filter(item => item.canApplyPrice && item.score >= 45);
-  const history = rankHistoryReferences(line, context.projects || [], context.allLines || []).filter(item => item.canApplyPrice);
-  const resources = rankResourceReferences(line, context.resources || [], context.prices || []).filter(item => item.canApplyPrice);
+  const project = context.projects?.find(item => item.id === line.projectId);
+  const quotas = rankQuotaReferences(line, context.quotas || [], project).filter(item => item.canApplyPrice && item.score >= 45);
+  const history = rankHistoryReferences(line, context.projects || [], context.allLines || [], project).filter(item => item.canApplyPrice);
+  const resources = rankResourceReferences(line, context.resources || [], context.prices || [], project).filter(item => item.canApplyPrice);
   const matched = [
     ...quotas.map(item => ({ ...item, costSource: 'enterprise_quota' })),
     ...history.map(item => ({ ...item, costSource: 'history' })),
@@ -64,7 +65,7 @@ export function suggestLineCost(line = {}, context = {}) {
     confidence: 'low',
     costSource: 'quote_factor',
     sourceLabel: '投标综合单价折算',
-    reason: `缺少同单位企业定额、历史成本或材料设备价格，暂按投标单价的 ${quoteFactor * 100}% 生成起算建议`,
+    reason: `缺少符合项目计价条件的企业定额、历史成本或材料设备价格，暂按投标单价的 ${quoteFactor * 100}% 起算`,
     costSourceRef: {
       id: `quote-factor:${line.id}:${quoteFactor}`,
       type: 'quote_factor',

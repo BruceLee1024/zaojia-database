@@ -1,7 +1,7 @@
 import { projectRepo } from '../data/repository.js?v=6.15';
 import { calculateControlPriceDiscount, costEstimationService, COST_SOURCE_OPTIONS, hasCostPrice } from '../services/costEstimationService.js?v=6.15&build=20260814f';
 import { costAiEstimationService } from '../services/costAiEstimationService.js?v=6.15&build=20260814f';
-import { costSourceReferenceService } from '../services/costSourceReferenceService.js?v=6.15&build=20260814f';
+import { costSourceReferenceService, isLinkedPriceSource } from '../services/costSourceReferenceService.js?v=6.15&build=20260814f';
 import { exportCostEstimateExcel } from '../data/excel.js?v=6.15';
 import { esc, fmtMoney, openModal, closeModal, toast, scopedDom } from '../utils/dom.js?v=6.15';
 
@@ -323,7 +323,7 @@ async function openAiCostSuggestions(model) {
       ${aiCostSummary('低置信度', result.counts.low, '条')}
     </div>
     <div class="flex flex-wrap items-center gap-2"><button id="costAiSelectReliable" class="h-8 border border-slate-300 bg-white px-3 text-xs text-slate-700">选择高/中置信度</button><button id="costAiSelectAll" class="h-8 border border-slate-300 bg-white px-3 text-xs text-slate-700">全部选择</button><button id="costAiClear" class="h-8 border border-slate-300 bg-white px-3 text-xs text-slate-700">清空选择</button><span id="costAiSelectedSummary" class="ml-auto text-xs text-slate-500"></span></div>
-    <div class="max-h-[52vh] overflow-auto rounded border border-slate-200 scroll-thin"><table class="w-full min-w-[1050px] text-sm"><thead class="sticky top-0 z-10 bg-slate-50 text-left text-xs text-slate-500"><tr><th class="w-12 px-3 py-2">应用</th><th class="px-3">清单项目</th><th class="w-28 px-3 text-right">投标单价</th><th class="w-36 px-3 text-right">AI 建议成本价</th><th class="w-20 px-3">置信度</th><th class="w-60 px-3">数据来源</th><th class="px-3">建议依据</th></tr></thead><tbody>${rows.map((row, index) => `<tr class="border-t border-slate-100"><td class="px-3 py-2"><input type="checkbox" data-ai-cost-check="${index}" data-confidence="${row.confidence}" ${row.apply ? 'checked' : ''} aria-label="应用 ${esc(row.lineName)} 的 AI 成本建议" /></td><td class="px-3 py-2"><div class="font-medium text-slate-900">${esc(row.lineName)}</div><div class="mt-0.5 text-xs text-slate-400">${esc(row.unit || '无单位')}</div></td><td class="px-3 py-2 text-right tabular-nums">${money(row.bidUnitPrice, currency)}</td><td class="px-3 py-2"><input data-ai-cost-price="${index}" type="number" step="0.01" value="${esc(row.suggestedPrice)}" class="h-8 w-full rounded border border-slate-300 px-2 text-right font-medium tabular-nums" aria-label="${esc(row.lineName)}AI 建议成本价" /></td><td class="px-3 py-2"><span class="badge ${confidenceBadge(row.confidence)}">${confidenceText(row.confidence)}</span></td><td class="px-3 py-2 text-xs text-slate-700">${esc(row.sourceLabel)}</td><td class="px-3 py-2 text-xs leading-5 text-slate-500">${esc(row.reason)}</td></tr>`).join('')}</tbody></table></div>
+    <div class="max-h-[52vh] overflow-auto rounded border border-slate-200 scroll-thin"><table class="w-full min-w-[1050px] text-sm"><thead class="sticky top-0 z-10 bg-slate-50 text-left text-xs text-slate-500"><tr><th class="w-12 px-3 py-2">应用</th><th class="px-3">清单项目</th><th class="w-28 px-3 text-right">投标单价</th><th class="w-36 px-3 text-right">AI 建议成本价</th><th class="w-20 px-3">置信度</th><th class="w-60 px-3">数据来源</th><th class="px-3">建议依据</th></tr></thead><tbody>${rows.map((row, index) => `<tr class="border-t border-slate-100"><td class="px-3 py-2"><input type="checkbox" data-ai-cost-check="${index}" data-confidence="${row.confidence}" ${row.apply ? 'checked' : ''} aria-label="应用 ${esc(row.lineName)} 的 AI 成本建议" /></td><td class="px-3 py-2"><div class="font-medium text-slate-900">${esc(row.lineName)}</div><div class="mt-0.5 text-xs text-slate-400">${esc(row.unit || '无单位')}</div></td><td class="px-3 py-2 text-right tabular-nums">${money(row.bidUnitPrice, currency)}</td><td class="px-3 py-2"><input data-ai-cost-price="${index}" type="number" step="0.01" value="${esc(row.suggestedPrice)}" ${isLinkedPriceSource(row.costSource) ? 'readonly title="按来源单价带入"' : ''} class="h-8 w-full rounded border border-slate-300 px-2 text-right font-medium tabular-nums read-only:bg-slate-50" aria-label="${esc(row.lineName)}AI 建议成本价" /></td><td class="px-3 py-2"><span class="badge ${confidenceBadge(row.confidence)}">${confidenceText(row.confidence)}</span></td><td class="px-3 py-2 text-xs text-slate-700">${esc(row.sourceLabel)}</td><td class="px-3 py-2 text-xs leading-5 text-slate-500">${esc(row.reason)}</td></tr>`).join('')}</tbody></table></div>
     ${result.warnings.length ? `<div class="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">${result.warnings.map(esc).join('<br>')}</div>` : ''}
   </div>`, `<button onclick="window.__modalClose()" class="h-9 border border-slate-300 bg-white px-3 text-sm">取消</button><button id="costAiApply" class="h-9 brand-bg px-4 text-sm text-white">应用选中建议</button>`);
 
@@ -446,7 +446,7 @@ function ratioBadge(ratio, riskCostRatio = 90) {
 function costSourceReferenceControl(line, disabled) {
   if (!line.costSource || line.costSource === 'manual') return '';
   const reference = line.costSourceRef;
-  return `<button type="button" data-cost-source-ref="${esc(line.id)}" ${disabled ? 'disabled' : ''} title="${esc(reference?.detail || '选择可追溯的数据依据')}" class="mt-1 block w-full truncate text-left text-[11px] ${reference ? 'text-teal-700 hover:underline' : 'text-amber-700 hover:underline'} disabled:text-slate-400">${reference ? `已引用 · ${esc(reference.label)}` : '选择具体依据'}</button>`;
+  return `<button type="button" data-cost-source-ref="${esc(line.id)}" ${disabled ? 'disabled' : ''} title="${esc(reference?.detail || '选择可追溯的数据依据')}" class="mt-1 block w-full truncate text-left text-[11px] ${reference ? 'text-teal-700 hover:underline' : 'text-amber-700 hover:underline'} disabled:text-slate-400">${reference ? `${reference.mode === 'cite' ? '仅引用' : '已引用'} · ${esc(reference.label)}` : '选择具体依据'}</button>`;
 }
 
 async function openCostSourceReferenceDialog(line, source, project, settings = {}) {
@@ -455,12 +455,15 @@ async function openCostSourceReferenceDialog(line, source, project, settings = {
   if (source === 'quote_factor') return openSingleFactorReferenceDialog(line, settings.quoteFactorRate);
   const references = await costSourceReferenceService.list(line, source);
   const sourceLabel = COST_SOURCE_OPTIONS.find(option => option.value === source)?.label || '成本来源';
-  const referenceTip = source === 'enterprise_quota'
-    ? '从“我的定额库”引用企业定额，并保留定额编号、版本及人工/材料/设备等价格组成。只有单位一致且定额已有有效单价时，才允许直接带入成本单价。'
-    : '引用会保留数据记录、日期和价格口径。只有单位一致时，系统才允许直接带入成本单价。';
+  const referenceTip = source === 'experience'
+    ? '经验指标可作为成本校核依据。'
+    : '带价需匹配项目币种、清单单位和来源适用条件。仅引用会保留依据。';
   openModal(`选择${sourceLabel}依据`, `<div class="space-y-3 text-sm">
     <div class="rounded border border-slate-200 bg-slate-50 px-3 py-2 text-xs leading-5 text-slate-600">${referenceTip}</div>
-    ${references.length ? `${source === 'enterprise_quota' ? '<label class="relative block"><span class="material-symbols-outlined absolute left-3 top-2.5 text-[18px] text-slate-400">search</span><input id="costQuotaReferenceSearch" class="h-10 w-full rounded border border-slate-300 pl-9 pr-3 text-sm" placeholder="搜索定额编码、名称、分类或版本" /></label>' : ''}<div class="max-h-[500px] space-y-2 overflow-auto pr-1">${references.map((reference, index) => `<article data-cost-ref-card data-cost-ref-search="${esc(`${reference.label} ${reference.detail}`.toLowerCase())}" class="rounded-lg border border-slate-200 bg-white p-3"><div class="flex items-start gap-3"><div class="min-w-0 flex-1"><div class="font-medium text-slate-900">${esc(reference.label)}</div><div class="mt-1 text-xs leading-5 text-slate-500">${esc(reference.detail)}</div>${reference.unitPrice != null ? `<div class="mt-2 font-semibold tabular-nums text-slate-900">¥${Number(reference.unitPrice).toLocaleString('zh-CN', { maximumFractionDigits: 2 })}<span class="ml-1 text-xs font-normal text-slate-400">/单位</span></div>` : ''}</div><div class="flex shrink-0 flex-col gap-2"><button data-cost-ref-index="${index}" data-cost-ref-mode="cite" class="h-8 border border-slate-300 bg-white px-3 text-xs text-slate-700">仅引用</button>${reference.canApplyPrice ? `<button data-cost-ref-index="${index}" data-cost-ref-mode="apply" class="h-8 brand-bg px-3 text-xs text-white">引用并带价</button>` : ''}</div></div></article>`).join('')}</div>` : `<div class="rounded-lg border border-dashed border-slate-300 p-8 text-center"><span class="material-symbols-outlined text-[28px] text-slate-400">link_off</span><div class="mt-2 font-medium text-slate-700">没有找到匹配数据</div><p class="mt-1 text-xs text-slate-500">可先在对应资料库中补充数据，或选择“手工测算”并在备注中记录依据。</p>${source === 'enterprise_quota' ? '<button id="costOpenQuotaLibrary" class="mt-4 h-9 border border-teal-300 bg-teal-50 px-4 text-xs font-medium text-teal-800">打开我的定额库</button>' : ''}</div>`}
+    ${references.length ? `
+      ${source === 'enterprise_quota' ? '<label class="relative block"><span class="material-symbols-outlined absolute left-3 top-2.5 text-[18px] text-slate-400">search</span><input id="costQuotaReferenceSearch" aria-label="搜索企业定额" class="h-10 w-full rounded border border-slate-300 pl-9 pr-3 text-sm" placeholder="搜索定额编码、名称、分类或版本" /></label>' : ''}
+      <div class="max-h-[500px] space-y-2 overflow-auto pr-1">${references.map(costReferenceCard).join('')}</div>`
+      : `<div class="rounded-lg border border-dashed border-slate-300 p-8 text-center"><div class="font-medium text-slate-700">没有找到匹配数据</div>${source === 'enterprise_quota' ? '<button id="costOpenQuotaLibrary" class="mt-4 h-9 border border-teal-300 bg-teal-50 px-4 text-xs font-medium text-teal-800">打开我的定额库</button>' : ''}</div>`}
   </div>`, `<button onclick="window.__modalClose()" class="h-9 border border-slate-300 bg-white px-3 text-sm">取消</button>`);
   document.getElementById('costQuotaReferenceSearch')?.addEventListener('input', event => {
     const keyword = event.target.value.trim().toLowerCase();
@@ -476,19 +479,39 @@ async function openCostSourceReferenceDialog(line, source, project, settings = {
   });
 }
 
+function costReferenceCard(reference, index) {
+  const price = reference.currency ? `${fmtMoney(reference.unitPrice, reference.currency)} ${reference.currency}` : `${number(reference.unitPrice)}（币种待核对）`;
+  const issues = reference.applyIssues || [];
+  return `<article data-cost-ref-card data-cost-ref-search="${esc(`${reference.label} ${reference.detail}`.toLowerCase())}" class="rounded-lg border border-slate-200 bg-white p-3">
+    <div class="flex flex-wrap items-start justify-between gap-3">
+      <div class="min-w-0 flex-1">
+        <div class="font-medium text-slate-900">${esc(reference.label)}</div>
+        <div class="mt-1 text-xs leading-5 text-slate-500">${esc(reference.detail)}</div>
+        ${reference.unitPrice != null ? `<div class="mt-2 font-semibold tabular-nums text-slate-900">${esc(price)}<span class="ml-1 text-xs font-normal text-slate-500">/单位</span></div>` : ''}
+        ${issues.length ? `<div class="mt-1 text-xs leading-5 text-amber-800">${esc(issues.join(' · '))}</div>` : ''}
+      </div>
+      <div class="flex shrink-0 flex-wrap gap-2">
+        <button type="button" data-cost-ref-index="${index}" data-cost-ref-mode="cite" class="h-8 border border-slate-300 bg-white px-3 text-xs text-slate-700">仅引用</button>
+        ${reference.canApplyPrice ? `<button type="button" data-cost-ref-index="${index}" data-cost-ref-mode="apply" class="h-8 brand-bg px-3 text-xs text-white">引用并带价</button>` : ''}
+      </div>
+    </div>
+  </article>`;
+}
+
 async function applyCostReference(line, source, reference, applyPrice) {
   if (!reference) return;
+  if (applyPrice && !reference.canApplyPrice) return toast(reference.applyIssues.join('、'), 'error');
   const citation = `引用：${reference.label}${reference.detail ? `（${reference.detail}）` : ''}`;
   const patch = {
     costSource: source,
-    costSourceRef: { ...reference, type: source, linkedAt: new Date().toISOString() },
+    costSourceRef: { ...reference, type: source, mode: applyPrice ? 'apply' : 'cite', linkedAt: new Date().toISOString() },
     costNote: mergeCitation(line.costNote, citation),
-    ...(applyPrice && reference.canApplyPrice ? { costUnitPrice: reference.unitPrice, costReviewStatus: 'pending' } : {}),
+    ...(applyPrice ? { costUnitPrice: reference.unitPrice, costReviewStatus: 'pending' } : {}),
   };
   await run(async () => {
     await costEstimationService.updateLine(line.id, patch);
     closeModal();
-    toast(applyPrice && reference.canApplyPrice ? '已引用数据并带入建议成本价，请复核' : '已保存数据引用', 'success');
+    toast(applyPrice ? '已引用数据并带入建议成本价，请复核' : '已保存数据引用', 'success');
     await render();
   });
 }

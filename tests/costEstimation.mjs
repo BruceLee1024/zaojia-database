@@ -9,7 +9,7 @@ import {
   normalizeCostSourceReference,
   summarizeCostEstimate,
 } from '../assets/services/costEstimationService.js?v=test-cost-estimation';
-import { rankHistoryReferences, rankIndicatorReferences, rankQuotaReferences, rankResourceReferences } from '../assets/services/costSourceReferenceService.js?v=test-cost-source-reference';
+import { costSourceReferenceService, rankHistoryReferences, rankIndicatorReferences, rankQuotaReferences, rankResourceReferences } from '../assets/services/costSourceReferenceService.js?v=test-cost-source-reference';
 import { generateCostSuggestions } from '../assets/services/costAiEstimationService.js?v=test-cost-ai';
 
 export function testCostEstimationMath() {
@@ -101,8 +101,9 @@ export function testCostEstimationMath() {
 
   const history = rankHistoryReferences(
     { id: 'current', projectId: 'p-current', code: 'TJ-5', name: 'C30混凝土', unit: 'm³' },
-    [{ id: 'p-old', name: '方兴大道', status: 'archived', archivedAt: '2025-01-01' }],
+    [{ id: 'p-old', name: '方兴大道', status: 'archived', archivedAt: '2025-01-01', currency: 'CNY' }],
     [{ id: 'old-line', projectId: 'p-old', code: 'TJ-5', name: 'C30混凝土', unit: 'm³', costUnitPrice: 86 }],
+    { id: 'p-current', currency: 'CNY' },
   );
   assert.equal(history[0].sourceId, 'old-line');
   assert.equal(history[0].unitPrice, 86);
@@ -110,7 +111,8 @@ export function testCostEstimationMath() {
 
   const quotas = rankQuotaReferences(
     { code: 'TJ-5', name: 'C30混凝土', unit: 'm³' },
-    [{ id: 'q1', code: 'TJ-5', name: 'C30混凝土', unit: 'm³', category: '土建', priceTotal: 75, version: '2026-A', breakdown: { 人工: 12, 材料: 55, 机械: 8 } }],
+    [{ id: 'q1', code: 'TJ-5', name: 'C30混凝土', unit: 'm³', category: '土建', priceTotal: 75, version: '2026-A', currency: 'CNY', breakdown: { 人工: 12, 材料: 55, 机械: 8 } }],
+    { currency: 'CNY' },
   );
   assert.equal(quotas[0].source, 'enterprise_quota');
   assert.equal(quotas[0].quotaItemId, 'q1');
@@ -123,7 +125,8 @@ export function testCostEstimationMath() {
   const resources = rankResourceReferences(
     { name: 'C30混凝土', unit: 'm³' },
     [{ id: 'r1', name: 'C30商品混凝土', unit: 'm³', preferredPriceId: 'rp1' }],
-    [{ id: 'rp1', resourceId: 'r1', unitPrice: 420, sourceType: 'supplier_quote', priceDate: '2026-08-01', status: 'active' }],
+    [{ id: 'rp1', resourceId: 'r1', unitPrice: 420, sourceType: 'supplier_quote', priceDate: '2000-01-01', status: 'active', currency: 'CNY' }],
+    { currency: 'CNY' },
   );
   assert.equal(resources[0].sourceId, 'rp1');
   assert.equal(resources[0].canApplyPrice, true);
@@ -138,7 +141,7 @@ export function testCostEstimationMath() {
     { id: 'ai-history', projectId: 'p-current', code: 'TJ-5', name: 'C30混凝土', unit: 'm³', unitPrice: 100 },
     { id: 'ai-factor', projectId: 'p-current', name: '临时设施', unit: '项', unitPrice: 1000 },
   ], {
-    projects: [{ id: 'p-old', name: '历史案例', status: 'archived' }],
+    projects: [{ id: 'p-old', name: '历史案例', status: 'archived', currency: 'CNY' }, { id: 'p-current', currency: 'CNY' }],
     allLines: [{ id: 'history-line', projectId: 'p-old', code: 'TJ-5', name: 'C30混凝土', unit: 'm³', costUnitPrice: 72 }],
     resources: [], prices: [],
   });
@@ -154,12 +157,39 @@ export function testCostEstimationMath() {
   const quotaAiSuggestions = generateCostSuggestions([
     { id: 'ai-quota', projectId: 'p-current', code: 'TJ-5', name: 'C30混凝土', unit: 'm³', unitPrice: 100 },
   ], {
-    quotas: [{ id: 'q1', code: 'TJ-5', name: 'C30混凝土', unit: 'm³', priceTotal: 75, version: '2026-A' }],
-    projects: [], allLines: [], resources: [], prices: [],
+    quotas: [{ id: 'q1', code: 'TJ-5', name: 'C30混凝土', unit: 'm³', priceTotal: 75, version: '2026-A', currency: 'CNY' }],
+    projects: [{ id: 'p-current', currency: 'CNY' }], allLines: [], resources: [], prices: [],
   });
   assert.equal(quotaAiSuggestions.suggestions[0].costSource, 'enterprise_quota');
   assert.equal(quotaAiSuggestions.suggestions[0].suggestedPrice, 75);
   assert.equal(quotaAiSuggestions.suggestions[0].costSourceRef.quotaItemId, 'q1');
+}
+
+const priceProject = { id: 'cost-project', name: '成本测算项目', status: 'doing', totalCost: 1000, currency: 'CNY', pricingDate: '2020-06-01', pricingRegion: { province: '江苏', city: '南京' } };
+const material = { id: 'r', name: 'C30混凝土', unit: 'm³', status: 'active' };
+const validPrice = { id: 'valid', resourceId: material.id, unitPrice: 320, currency: 'CNY', status: 'active', region: { province: '江苏' }, priceDate: '2000-01-01', validTo: '2099-01-01' };
+const referencePrices = [
+  validPrice,
+  { ...validPrice, id: 'usd', currency: 'USD', unitPrice: 10 },
+  { ...validPrice, id: 'expired', validTo: '2021-01-01' },
+  { ...validPrice, id: 'date', validFrom: '2021-01-01' },
+  { ...validPrice, id: 'region', region: { province: '江苏', city: '苏州' } },
+  { ...validPrice, id: 'project', projectId: 'another-project' },
+  { ...validPrice, id: 'withdrawn', status: 'withdrawn' },
+  { ...validPrice, id: 'unknown', currency: '' },
+];
+
+function assertResourcePricingReasons(references) {
+  assert.equal(references.find(item => item.sourceId === 'valid').canApplyPrice, true);
+  const expected = [
+    ['usd', '币种不一致'], ['expired', '价格已过期'], ['date', '未覆盖项目计价日期'],
+    ['region', '地区与项目不匹配'], ['project', '限定用于其他项目'], ['withdrawn', '已撤回'], ['unknown', '币种待核对'],
+  ];
+  for (const [id, reason] of expected) {
+    const item = references.find(row => row.sourceId === id);
+    assert.equal(item.canApplyPrice, false, id);
+    assert.ok(item.applyIssues.some(text => text.includes(reason)), id);
+  }
 }
 
 export async function testCostEstimationPersistence() {
@@ -177,9 +207,11 @@ export async function testCostEstimationPersistence() {
     },
   };
   const repo = await import('../assets/data/repository.js?v=6.15');
-  await repo.projectRepo.replaceAll([{ id: 'cost-project', name: '成本测算项目', status: 'doing', totalCost: 1000 }]);
+  const pastProject = { id: 'cost-past', name: '历史项目', status: 'archived', currency: 'CNY', pricingRegion: priceProject.pricingRegion };
+  await repo.projectRepo.replaceAll([priceProject, pastProject]);
   await repo.boqRepo.replaceAll([
-    { id: 'cost-line-1', projectId: 'cost-project', name: '池壁', qty: 10, factor: 1, unitPrice: 100, amount: 1000 },
+    { id: 'cost-line-1', projectId: 'cost-project', name: '池壁', unit: 'm³', qty: 10, factor: 1, unitPrice: 100, amount: 1000 },
+    { id: 'cost-line-old', projectId: pastProject.id, name: '池壁', unit: 'm³', costUnitPrice: 68 },
   ]);
 
   const updated = await costEstimationService.updateLine('cost-line-1', {
@@ -199,9 +231,10 @@ export async function testCostEstimationPersistence() {
   assert.equal(factored.costReviewStatus, 'pending');
   assert.equal(factored.costSource, 'quote_factor');
 
+  await costEstimationService.updateLine('cost-line-1', { costUnitPrice: null });
   const aiCount = await costEstimationService.applyAiSuggestions('cost-project', [{
     lineId: 'cost-line-1', suggestedPrice: 68, costSource: 'history', sourceLabel: '历史项目 · 池壁', reason: '同编码同单位历史内部成本价',
-    costSourceRef: { id: 'history:cost-line-old', type: 'history', label: '历史项目 · 池壁', unitPrice: 68 },
+    costSourceRef: { id: 'history:cost-line-old', sourceId: 'cost-line-old', type: 'history', label: '历史项目 · 池壁', unitPrice: 68 },
   }]);
   assert.equal(aiCount, 1);
   const aiPriced = (await repo.boqRepo.byProject('cost-project'))[0];
@@ -210,8 +243,47 @@ export async function testCostEstimationPersistence() {
   assert.equal(aiPriced.costSourceRef.id, 'history:cost-line-old');
   assert.equal(aiPriced.costNote.includes('AI建议：'), true);
 
+  const lines = ['manual-price', 'ai-price', 'withdrawn-price'].map(id => ({ id, projectId: priceProject.id, name: material.name, unit: material.unit, qty: 2, amount: 800, unitPrice: 400 }));
+  await repo.boqRepo.replaceAll(lines);
+  const expiring = { ...validPrice, id: 'confirm-vs-preview', resourceId: 'second-material' };
+  const secondMaterial = { ...material, id: 'second-material', name: '不锈钢管' };
+  await repo.resourceRepo.replaceAll([material, secondMaterial]);
+  await repo.resourcePriceRepo.replaceAll([...referencePrices, expiring]);
+  await repo.boqRepo.update('withdrawn-price', { name: secondMaterial.name });
+  const manual = lines[0];
+  const references = await costSourceReferenceService.list(manual, 'resource');
+  assertResourcePricingReasons(references);
+  const valid = references.find(item => item.sourceId === 'valid');
+  const foreign = references.find(item => item.sourceId === 'usd');
+  const costPatch = reference => ({ costSource: 'resource', costSourceRef: reference, costUnitPrice: reference.unitPrice, costReviewStatus: 'pending' });
+  await assert.rejects(() => costEstimationService.updateLine(manual.id, costPatch(foreign)), /币种不一致/);
+  const cited = await costEstimationService.updateLine(manual.id, { costSource: 'resource', costSourceRef: { ...foreign, mode: 'cite' } });
+  assert.equal(hasCostPrice(cited), false);
+  assert.equal(cited.costSourceRef.currency, 'USD');
+  assert.equal(cited.costSourceRef.mode, 'cite');
+  const applied = await costEstimationService.updateLine(manual.id, costPatch(valid));
+  assert.equal(applied.costAmount, 640);
+  assert.equal(applied.costSourceRef.validTo, '2099-01-01');
+
+  const aiContext = { projects: [priceProject], resources: [material, secondMaterial], prices: [...referencePrices, expiring] };
+  const suggestions = generateCostSuggestions(await repo.boqRepo.byProject(priceProject.id), aiContext).suggestions;
+  assert.deepEqual(suggestions.map(row => row.costSourceRef.sourceId), ['valid', expiring.id]);
+  await assert.rejects(() => costEstimationService.applyAiSuggestions(priceProject.id, [
+    { ...suggestions[0], suggestedPrice: valid.unitPrice + 1 },
+  ]), /带入单价与来源单价不一致/);
+  assert.equal(hasCostPrice(await repo.boqRepo.findById('ai-price')), false);
+  const invalidOnly = generateCostSuggestions([manual], { ...aiContext, prices: referencePrices.filter(item => item.id !== 'valid') }).suggestions[0];
+  assert.equal(invalidOnly.costSource, 'quote_factor');
+  assert.equal(invalidOnly.apply, false);
+  await repo.resourcePriceRepo.update(expiring.id, { status: 'withdrawn' });
+  await assert.rejects(() => costEstimationService.updateLine('withdrawn-price', costPatch(suggestions[1].costSourceRef)), /价格已撤回/);
+  await assert.rejects(() => costEstimationService.applyAiSuggestions(priceProject.id, suggestions), /价格已撤回/);
+  assert.equal(hasCostPrice(await repo.boqRepo.findById('ai-price')), false, '同一批中的失效报价不得导致部分写入');
+  assert.equal(await costEstimationService.applyAiSuggestions(priceProject.id, [suggestions[0]]), 1);
+  assert.equal((await repo.boqRepo.findById('ai-price')).costSourceRef.sourceId, 'valid');
+
   await repo.projectRepo.update('cost-project', { status: 'archived' });
-  await assert.rejects(() => costEstimationService.updateLine('cost-line-1', { costUnitPrice: 70 }), /只读状态/);
+  await assert.rejects(() => costEstimationService.updateLine('manual-price', { costUnitPrice: 70 }), /只读状态/);
   globalThis.window = previousWindow;
   globalThis.localStorage = previousLocalStorage;
 }
